@@ -270,6 +270,11 @@ func (n *Node) handlePut(ctx context.Context, w http.ResponseWriter, r *http.Req
 		return
 	} else if cl >= 0 {
 		reserve = cl
+		if multipartBody {
+			// The metadata part is buffered apart from the file part; its
+			// slack (buffers are sized max+1) stays inside the reservation.
+			reserve += MaxMetadataSize + 1
+		}
 	}
 	if !n.budget.tryAcquire(reserve) {
 		n.cnt.putsRejected.Add(1)
@@ -280,9 +285,9 @@ func (n *Node) handlePut(ctx context.Context, w http.ResponseWriter, r *http.Req
 	n.d.Alarms.Clear(AlarmMemoryBudget)
 
 	if multipartBody {
-		req.meta, req.payload, err = readMultipart(r.Body, params["boundary"])
+		req.meta, req.payload, err = readMultipart(r.Body, params["boundary"], reserve)
 	} else {
-		req.payload, err = readLimited(r.Body, MaxFileSize, reserve)
+		req.payload, err = readBody(r.Body, MaxFileSize, reserve)
 	}
 	if err != nil {
 		n.cnt.putsRejected.Add(1)
@@ -321,23 +326,33 @@ func (n *Node) handlePut(ctx context.Context, w http.ResponseWriter, r *http.Req
 	}
 }
 
-// readLimited reads a body of at most max bytes, sized up front when the
-// length is known.
-func readLimited(body io.Reader, max int64, sizeHint int64) ([]byte, error) {
-	buf := bytes.NewBuffer(make([]byte, 0, min(sizeHint, max)+1))
-	n, err := io.Copy(buf, io.LimitReader(body, max+1))
-	if err != nil {
+// readBody reads a body of at most limit bytes into one buffer of hint+1 bytes
+// (capped at limit+1), allocated once and never grown, so the memory a request
+// holds is what the budget reserved for it. A body longer than limit is
+// errTooLarge; a body longer than a hint below limit is errBadRequest (it
+// contradicts its declared length).
+func readBody(body io.Reader, limit, hint int64) ([]byte, error) {
+	buf := make([]byte, min(max(hint, 0), limit)+1)
+	n, err := io.ReadFull(body, buf)
+	switch {
+	case err == nil: // buffer full: more bytes than expected
+		if int64(len(buf)) > limit {
+			return nil, errTooLarge
+		}
+		return nil, errBadRequest
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return buf[:n], nil
+	default:
 		return nil, errBadRequest
 	}
-	if n > max {
-		return nil, errTooLarge
-	}
-	return buf.Bytes(), nil
 }
 
 // readMultipart parses a multipart PUT: an optional "metadata" part first,
 // then exactly one "file" part, nothing else.
-func readMultipart(body io.Reader, boundary string) (meta, file []byte, err error) {
+//
+// budget is the reservation of the whole request: the metadata buffer takes
+// at most MaxMetadataSize+1 of it and the file buffer gets the rest.
+func readMultipart(body io.Reader, boundary string, budget int64) (meta, file []byte, err error) {
 	mr := multipart.NewReader(body, boundary)
 	haveFile := false
 	for first := true; ; first = false {
@@ -353,7 +368,7 @@ func readMultipart(body io.Reader, boundary string) (meta, file []byte, err erro
 			if !first {
 				return nil, nil, errBadRequest // after the file, or repeated
 			}
-			if meta, err = readLimited(p, MaxMetadataSize, 0); err != nil {
+			if meta, err = readBody(p, MaxMetadataSize, MaxMetadataSize); err != nil {
 				return nil, nil, err
 			}
 		case "file":
@@ -361,7 +376,7 @@ func readMultipart(body io.Reader, boundary string) (meta, file []byte, err erro
 				return nil, nil, errBadRequest
 			}
 			haveFile = true
-			if file, err = readLimited(p, MaxFileSize, 0); err != nil {
+			if file, err = readBody(p, MaxFileSize, budget-int64(cap(meta))); err != nil {
 				return nil, nil, err
 			}
 		default:
