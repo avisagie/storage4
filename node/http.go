@@ -16,8 +16,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"storage4/catalogue"
+	"storage4/disk"
 	"storage4/format"
 	"storage4/names"
 )
@@ -180,10 +182,22 @@ func (n *Node) fail(w http.ResponseWriter, err error) {
 		errors.Is(err, errRetriesExhausted), errors.Is(err, errLookupUncertain), errors.Is(err, errNoReplicaSealed),
 		errors.Is(err, errCounterUnavailable), errors.Is(err, errReplicaCreate), errors.Is(err, context.Canceled):
 		retryLater(w, http.StatusServiceUnavailable, "unavailable")
+	case isDiskError(err):
+		// A disk that is full or failing (for example while rebuilding an
+		// index during shard recovery) is a condition to retry, not a bug.
+		n.d.Logger.Warn("request failed on a disk error", "err", err.Error())
+		retryLater(w, http.StatusServiceUnavailable, "unavailable")
 	default:
 		n.d.Logger.Error("request failed", "err", err.Error())
 		plain(w, http.StatusInternalServerError, "internal error")
 	}
+}
+
+// isDiskError reports whether err is a disk-level failure: no space, an I/O
+// error (injected or real), or a disk that went away.
+func isDiskError(err error) bool {
+	return errors.Is(err, disk.ErrNoSpace) || errors.Is(err, disk.ErrIO) ||
+		errors.Is(err, syscall.EIO) || errors.Is(err, disk.ErrCrashed)
 }
 
 func etagOf(sha [32]byte) string { return `"` + hex.EncodeToString(sha[:]) + `"` }

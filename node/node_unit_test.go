@@ -1,11 +1,20 @@
 package node
 
 import (
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"storage4/disk"
 )
 
 func TestConfigDefaultsAndValidation(t *testing.T) {
@@ -133,5 +142,27 @@ func TestAlarmsRecording(t *testing.T) {
 	a.Clear(AlarmDiskExcluded)
 	if got := a.Active(); len(got) != 1 || got[0] != AlarmReplicaUnavailable {
 		t.Fatalf("active = %v", got)
+	}
+}
+
+// A full or failing disk on the request path is retryable: 503, never 500.
+func TestDiskErrorsAreUnavailableNot500(t *testing.T) {
+	n := &Node{d: Deps{Alarms: NopAlarms{}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}
+	for name, err := range map[string]error{
+		"no space": fmt.Errorf("recover volume: index: atomic write x: %w", disk.ErrNoSpace),
+		"io":       fmt.Errorf("recover volume: %w", disk.ErrIO),
+		"real eio": fmt.Errorf("read: %w", syscall.EIO),
+		"crashed":  fmt.Errorf("open: %w", disk.ErrCrashed),
+	} {
+		rec := httptest.NewRecorder()
+		n.fail(rec, err)
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+			t.Errorf("%s: status %d, Retry-After %q", name, rec.Code, rec.Header().Get("Retry-After"))
+		}
+	}
+	rec := httptest.NewRecorder()
+	n.fail(rec, errors.New("a bug"))
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("unclassified error: status %d, want 500", rec.Code)
 	}
 }
