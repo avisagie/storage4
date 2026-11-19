@@ -1,0 +1,129 @@
+# Remote replicas and cross-node placement (`node/`, `transport/`), milestone 7c
+
+Status: **design, awaiting review** (2026-11-19). Human gate: seal and epoch logic, replica fencing, placement. Sources: design-notes §6, §9; `docs/node.md` §4, §6, §7 and "Seals that cannot complete"; `docs/transport.md`; `docs/volume.md`; `docs/nameindex.md`; `docs/sim.md`. Scope: **a volume's three replicas live on disks of different nodes**; the owner writes and reads them over the internal transport. Out of scope (7d): lease loss, handover, taking over a shard that has an open volume of a dead owner. Out of scope (8): repair, erasure.
+
+## 1. Invariants touched
+
+- **Ack only after all replicas fsync; never on quorum.** Unchanged, now across nodes. This is also what makes fencing work (§4).
+- **One writer per open volume; replicas reject stale epochs.** The replica service rejects appends to a replica that is sealed, closed or unknown to it (§4).
+- **A restarted owner never resumes an open volume; on replica failure seal, don't repair.** Unchanged. New: a **restarted replica host** does not resume either (§4).
+- **Only the lease holder opens or appends.** The replica service accepts replica verbs only from nodes the catalogue lists as live, with the internal token; the lease check stays at the owner and in the catalogue (`OpenVolume`, `BeginSeal`, `FinishSeal` are lease-gated).
+- **A seq is never reused in a volume.** Unchanged: the owner's writer logic decides seqs; a failed replica kills the volume.
+- Every read verifies the record header (magic, header CRC, seq, check, **name**) against the locator. The replica verifies; the owner **verifies again** on what it receives (§6).
+- Index files stay caches, never trusted without the header check.
+- No names, metadata or keys in alarms and metrics.
+
+Test layers: L1 (replica service on in-memory disks, fault FS), contract (no catalogue change), **L3 for everything across nodes** (§9).
+
+## 2. The replica seam, made concrete
+
+`docs/node.md` §4 sketched `replica`. It becomes the one interface the committer, sealer and reader use; there are two implementations.
+
+```go
+type replica interface {
+    ID() catalogue.DiskID                                   // the disk this replica is on
+    Append(ctx, entries []volume.Entry) ([]volume.Locator, error) // durable on return
+    Seal(ctx, epoch uint32, committed int64) (format.Seal, error) // idempotent; builds .idx/.nidx
+    Lookup(ctx, name string) (volume.Locator, bool, error)  // sealed volumes: via .nidx, name verified
+    ReadHead(ctx, loc volume.Locator, name string) (*head, error) // record header + payload stream
+    Close() error                                           // forget the handle; does not seal
+}
+```
+
+- `localReplica` wraps today's `volume.Writer` / `nameindex.Store` on a local disk (behaviour unchanged).
+- `remoteReplica` calls the replica service of the node that hosts the disk, through `transport.Forward` on internal paths (§3). No transport interface change: the verbs are HTTP-shaped requests on the internal handler, like forwarded client requests.
+- The owner holds one `replica` per disk of an open volume; sealed volumes are read through whichever replicas the catalogue lists as `ok`.
+
+## 3. Replica service (every node, internal handler only)
+
+Paths under `/internal/replica/…` on the internal listener, authenticated by the internal token like forwarding. A node serves them for **its own disks only** (`byID`); an unknown or non-local disk is `404`. All requests carry the volume ID and the disk ID; bodies are binary, small framing defined next to the code.
+
+| Verb | Meaning | Server action |
+|---|---|---|
+| `create` | open a new replica | `volume.Create` with the header the owner built; register an in-memory writer in the **open-replica registry** keyed by volume ID |
+| `append` | batch of entries | `Writer.Append(entries)` (group commit already batched by the owner); returns locators and committed length; fsync before answering |
+| `seal` | `SealFile`-style seal at `(epoch, committed)` | close the writer if any, `volume.SealFile(path, committed, epoch, check)`, build `.idx` and `.nidx` from the file (`ensureIdx` / `Store.Rebuild`), fsync; idempotent |
+| `lookup` | sealed volume, by name | `Store.Lookup(bucket, volume, name)`; returns the locator or "not found"; the server has verified the name in the record |
+| `readhead` | read a record | `volume.ReadHead(file, loc, name)`; returns the raw fixed header and region A bytes, then the raw region B (payload) stream |
+| `stat` | committed length and sealed flag | for recovery decisions |
+
+- **Indexes are built by each replica from its own sealed file**, not shipped by the owner. Today the owner hands the in-memory name map to every local disk's store at seal (`d.store.Write(..., builder)`); remote replicas cannot use that. A scan of a ≤1 GiB volume at seal costs one sequential read. The owner keeps using its in-memory map for local replicas as now (fast path), so single-node behaviour and speed do not change.
+- **Open-replica registry** is in memory only. After a restart of the hosting node it is empty: `append` for an unknown open replica answers `409`, the owner treats the replica as failed and seals (§5). `seal` and `stat` work on files regardless of the registry (recovery).
+- A replica host never decides anything: no seal on its own, no repair, no catalogue writes (except through the owner/recovery paths that exist today).
+
+## 4. Fencing and why all-replica ack is enough (gate)
+
+Claim: **a stale or zombie owner can never get an acknowledgement for a write that the new owner then fails to see.**
+
+Argument. An acknowledgement requires an fsync on **all three** replicas (invariant). Take a new owner (after lease loss/handover, 7d; or this node after restart) that finishes a seal as follows: `BeginSeal` bumps the catalogue epoch; then `seal` is issued to the replicas; the committed length used is the length of the longest prefix **every reachable replica holds** (minimum over replies), with at least one replica answering. Every acknowledged record is on all three replicas, so it is on every replica that answers, so it lies within that minimum. Records beyond the minimum were never acknowledged and are cut off (`SealFile` truncates). A sealed replica rejects every later `append` (`409`). So once the new owner has sealed even **one** replica, the old owner cannot complete an all-replica append any more and cannot acknowledge; a replica the new owner could not reach may still accept the old owner's bytes, but those can never be acknowledged and are dropped when that replica is sealed or marked failed later.
+
+What the replica service enforces: `append` only on an open replica registered by `create` in this process and not sealed; a sealed file answers `409`. This needs no epoch value on `append` and no new persistent state. (Considered and rejected for now: carrying the lease generation on every `append` and remembering the highest seen per shard in each replica service. It would also fence a zombie that had not yet been sealed against, but it adds state and a persistence question; all-replica ack already makes it unnecessary. Reopen if single-replica acks ever appear.)
+
+Corollary: this relies on the owner using its **own acked length**, not replica-reported lengths, as the committed length when it seals its own open volume (§5), and on recovery using the minimum over reachable replicas (§7).
+
+## 5. Write path
+
+1. `openNewLocked`: choose three disks (§8), `OpenVolume` in the catalogue (lease-gated), then `create` on each replica **in parallel**; if any create fails, mark that disk suspect and choose again (as today for local disks); if none can be completed, `503`.
+2. Committer: as today, but `Append` goes to the three `replica`s in parallel. Remote replicas get a per-batch **timeout** (`Config.ReplicaTimeout`, default 10 s on the injected clock via `Clock.After` and context cancel). A timeout counts as a replica failure.
+3. Any failure (error, timeout, `409`, short reply, replicas disagree on locators) kills the volume as today: the batch is not acked, the volume is sealed and the request retries on a new volume (up to three attempts).
+4. `ov.final`, the length the owner seals at, is the **owner's acked length**: the committed length after the last batch that was acknowledged. Today it is the minimum of the writers' lengths; with remote replicas the owner cannot read a failed or silent replica's length, and does not need to: everything acked is on all replicas, and everything beyond was never acked.
+5. Seal: `BeginSeal` → `seal(epoch, acked)` on every replica in parallel → replicas that answered build indexes locally → `FinishSeal`. A replica that fails is a dud (marked `failed` in the catalogue) **only after at least one other replica sealed** (existing rule). Pending seals, retry from `tick` and `Stop`, `errNoReplicaSealed`: unchanged; the retry now issues `seal` to remote replicas again, and the replica service treats `seal` on an already sealed file as a no-op that fsyncs (idempotent, as `SealFile` is).
+6. Seal-record differences between replicas after a retried seal remain as decided (identical up to the committed length).
+
+## 6. Read path
+
+- **Open volume** (owner's in-memory map): `readhead` on a replica, local first, else any `ok` replica; on error or corrupt header try the next (existing fallback and exclusions per (replica, volume)).
+- **Sealed volume**: the owner walks the volumes newest first as today. For each, `lookup` on an `ok` replica (local first, then others by lowest load, then by order); `not found` from one replica is authoritative for that volume (replicas are identical up to the committed length), an error tries the next replica; if none answers, the volume is *unreadable* and the lookup is *uncertain* (existing rule: `503`, never an older version).
+- **Streaming and verification.** `readhead` returns the raw header and region A (name, sha256, metadata) and then region B. The owner **re-verifies** the header (magic, header CRC, seq, check, name against its locator) with the same decoder as for local reads, and checks the payload CRC on the stream exactly as the local path does (the last chunk is held back until the CRC is verified, the abort-on-failure behaviour from milestone 6). A byte-flipping network or a lying replica service can therefore not return wrong data; at worst it causes a retry on another replica and an alarm.
+- **Owner vs receiving node.** Unchanged from 7b: GET goes to the owner and is streamed back. (Possible later optimisation, not in 7c: a receiving node reads sealed volumes of a shard with no lease directly from replicas.)
+
+## 7. Recovery and takeover
+
+- **Start** (existing `recoverAll`): the node seals the volumes **it owns** (node part of the volume ID equals its own ID) that are `open` or `sealing` in the catalogue, now by `stat` + `seal` on the remote replicas too: committed length = the minimum over replicas that answer (at least one must), `BeginSeal`, `seal` everywhere reachable, indexes, `FinishSeal`; unreachable replicas become duds only if another replica sealed. It no longer iterates "volumes on my disks" (`ListDiskVolumes`), which would include other nodes' replicas; owned volumes are found by listing the shard volumes of the buckets (or `ListDiskVolumes` filtered by owner node part).
+- A node that merely **hosts** replicas of other nodes' volumes does nothing at start: its registry is empty, so those owners' next `append` fails and they seal.
+- **Takeover of a shard by another node while its owner is alive or dead** (an open volume exists, the lease is free or expired): this is **7d**. In 7c the 7b routing rule 2 is relaxed only to: *a shard whose volumes are all sealed may be owned by any node* (a new owner needs no data on its own disks any more). A shard whose newest volume is still `open`/`sealing` stays with the node that owns that volume (rule 2 as now, `503` while that node is down) until 7d.
+
+## 8. Placement across nodes (gate)
+
+Replaces `placement()` (open-volume count order over local disks).
+
+- **Failure domain = node.** Pick three disks on **three different nodes** when at least three live nodes have eligible disks.
+- **Eligible disk:** catalogue state `active`, node live, not suspect (existing `suspectUntil`), and `used/capacity` below the cutoff (default 85%, `Config.PlaceCutoff`); disks that never reported capacity are eligible with fill 0.
+- **Power of two choices per replica:** sample two eligible disks on nodes not yet chosen, take the lower fill ratio, tie-break on fewer open volumes, then on a rendezvous hash for determinism. Inputs are the heartbeat figures (`Disks()`), seconds-stale. Owner locality is not special: the owner's own disks are candidates like any other (design-notes §9).
+- **Fewer than three nodes with eligible disks (decision for you).** Options: (a) `503`, strict; (b) fall back to several disks on one node, in this order of preference: 3 nodes, then 2 nodes with one hosting two, then 1 node with three disks, with an alarm `degraded-placement`. Single-node deployments and today's behaviour need (b). I recommend (b) with the alarm, plus `Config.MinReplicaNodes` (default 1) so an operator can demand more.
+- **Fill ratio vs owner load** stay separate measures (docs/transport.md §8): placement uses disk fill; owner choice uses `OwnedVolumes`.
+
+## 9. Simulator (written first)
+
+The sim already has N nodes with 4 disks each, forwarding and network faults. Changes: placement now spans nodes, so a PUT touches remote replicas. New events and checks:
+
+| Event | Effect | Exposes |
+|---|---|---|
+| Replica host killed during an append | `append` to it fails/hangs; its disk crashes | volume sealed at the acked length, retry on a new volume, no ack without the third fsync |
+| Partition owner→one replica host | `append`/`seal` to it fail | seal with a dud, volume sealed and readable from the others |
+| Dropped response on `append` | replica wrote, owner saw an error | volume killed, replica holds extra bytes beyond the acked length; seal truncates them |
+| Dropped response on `seal` | replica sealed, owner retries | idempotent `seal`, `FinishSeal` once |
+| Replica host restarted | registry empty | next `append` is `409`, owner seals and moves on |
+| Slow replica (timeout) | delayed answer past `ReplicaTimeout` | failure path, no hang (needs delay support: parked delivery, planned for 7d; a drop is the 7c stand-in) |
+| Owner killed between replica appends | some replicas have the batch, none was acked | restart seals at the minimum; unacked bytes cut |
+
+New/extended checks: replicas of every volume are on distinct nodes whenever three nodes had eligible disks at open time (placement); "acked record on all three replicas" is the existing committed-prefix byte comparison, now across nodes; an acked PUT is readable after any single node or replica host loss while the others live (invariant 1 with failures injected).
+
+## 10. Code shape and order of work
+
+1. `replica` interface; `localReplica` extracted from today's code with **no behaviour change**; all existing tests green (including the sim).
+2. Replica service (`node/replicasvc.go`) and `remoteReplica` (`node/replicaclient.go`) on `transport/mem`, verbs in §3, L1 tests on in-memory and fault disks (restart empties the registry; sealed replica rejects append; idempotent seal; lookup/readhead verify names).
+3. Placement (`node/place.go`), replacing `placement()`; tests including the fallback rules and fill-ratio balance.
+4. Wire the committer, sealer, reader and recovery to `replica`; remove the local-only assumptions (`byID` lookups, `localDisk` in `found`).
+5. Sim events and checks above, **with negative tests** (e.g. an append accepted by a sealed replica must trip the checks).
+6. Docs: node.md §4, §6, §7 and design-notes §9 updated; api.md untouched.
+
+## 11. Open questions for you
+
+1. **Fencing argument (§4):** is "all-replica ack + sealed replicas reject appends" enough, without carrying the lease generation on `append`? This is the core safety claim of 7c.
+2. **Placement fallback (§8):** (a) strict `503` or (b) degrade to fewer nodes with an alarm. Recommend (b); default `MinReplicaNodes = 1`.
+3. **Indexes built by each replica from its file (§3)**, rather than shipped by the owner. One extra sequential read per sealed volume per remote replica; simpler and keeps indexes pure caches. OK?
+4. **Seal at the owner's acked length (§5.4)** instead of the minimum of writer-reported lengths.
+5. **Rule 2 relaxed only for fully sealed shards (§7).** Takeover of open volumes waits for 7d.
+6. **`ReplicaTimeout` 10 s** on the injected clock; a timed-out replica fails the volume.
+7. `PlaceCutoff` 85% default (design-notes says ~85–90%).
