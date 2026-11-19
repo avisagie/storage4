@@ -178,7 +178,7 @@ func (n *Node) fail(w http.ResponseWriter, err error) {
 		errors.Is(err, catalogue.ErrLeaseLost), errors.Is(err, errNoReplicaSet),
 		errors.Is(err, errLeaseUnavailable), errors.Is(err, errTooManyOpen),
 		errors.Is(err, errRetriesExhausted), errors.Is(err, errLookupUncertain), errors.Is(err, errNoReplicaSealed),
-		errors.Is(err, errCounterUnavailable), errors.Is(err, context.Canceled):
+		errors.Is(err, errCounterUnavailable), errors.Is(err, errReplicaCreate), errors.Is(err, context.Canceled):
 		retryLater(w, http.StatusServiceUnavailable, "unavailable")
 	default:
 		n.d.Logger.Error("request failed", "err", err.Error())

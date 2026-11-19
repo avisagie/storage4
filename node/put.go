@@ -18,6 +18,9 @@ var (
 	errPrecondition = errors.New("node: precondition failed")
 	// errRetriesExhausted: the volume kept failing under this request (503).
 	errRetriesExhausted = errors.New("node: append retries exhausted")
+	// errReplicaCreate: creating a replica of a new volume failed; the disk is
+	// marked suspect and the volume sealed, so a retry places it elsewhere.
+	errReplicaCreate = errors.New("node: create replica failed")
 )
 
 // putRequest is a validated PUT: buffered file, optional metadata, its
@@ -79,6 +82,10 @@ func (n *Node) put(ctx context.Context, b catalogue.Bucket, name string, r putRe
 	for attempt := 0; attempt < 3; attempt++ {
 		n.makeRoom(ctx)
 		ov, err := sh.writable(ctx)
+		if errors.Is(err, errReplicaCreate) {
+			n.cnt.appendRetries.Add(1)
+			continue // the failing disk is suspect now; place on other disks
+		}
 		if err != nil {
 			return false, err
 		}

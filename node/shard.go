@@ -238,7 +238,8 @@ func (sh *shard) openNewLocked(ctx context.Context) (*openVolume, error) {
 		pcg := rand.New(rand.NewPCG(seed1, seed2))
 		w, err := volume.Create(d.fs, hdr, volume.Options{MaxSize: n.cfg.VolumeMaxSize, Rand: pcg.Uint32})
 		if err != nil {
-			createErr = fmt.Errorf("create replica: %w", err)
+			createErr = fmt.Errorf("%w: %w", errReplicaCreate, err)
+			d.markSuspect(n.d.Clock.Now())
 			break
 		}
 		reps = append(reps, &replicaW{d: d, w: w})

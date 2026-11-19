@@ -143,7 +143,7 @@ Per open volume: one committer. Per node: one maintenance loop (lease renewals, 
 
 ## 12. Tests
 
-- L1: PUT/GET/HEAD/metadata round trips; dedup (same bytes, same metadata → `200`; same bytes, new metadata → `201`; A→B→A); conditions; concurrent identical PUTs of one name store one version; concurrent different names share a group commit; replica failure (faulty FS: fsync error, ENOSPC, torn write) seals and retries on a new volume, no ack without all three fsyncs, no seq reuse; crash at any write (`Mem.Crash`) then `Start` seals leftovers and every acked PUT is readable; memory budget `503`; `Stop`/`Start` in one process, several nodes in one process, goroutine leak check; reads verify names (collision via injected fingerprint); `DELETE` bucket then `410`.
+- L1: PUT/GET/HEAD/metadata round trips; dedup (same bytes, same metadata → `200`; same bytes, new metadata → `201`; A→B→A); conditions; concurrent identical PUTs of one name store one version; concurrent different names share a group commit; replica failure (faulty FS: fsync error, ENOSPC, torn write) seals and retries on a new volume; a replica that cannot be created marks its disk suspect and the PUT retries on other disks (`503` when none is left, never `500`), no ack without all three fsyncs, no seq reuse; crash at any write (`Mem.Crash`) then `Start` seals leftovers and every acked PUT is readable; memory budget `503`; `Stop`/`Start` in one process, several nodes in one process, goroutine leak check; reads verify names (collision via injected fingerprint); `DELETE` bucket then `410`.
 - In-process e2e: the same HTTP suite against `catalogue/mem`, SQLite and PostgreSQL (`STORAGE4_TEST_PG_DSN` or testcontainers once added).
 
 ## Open items for review

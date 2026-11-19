@@ -243,3 +243,63 @@ func TestEmptySealedVolumeIsNotUncertain(t *testing.T) {
 		t.Fatal("a volume with records and no usable replica must be unreadable")
 	}
 }
+
+// failCreate returns a wrapper whose disk 0 fails creating a volume (its
+// directory sync) while *on is set.
+func failCreate(on *bool) func(int, *disk.Mem) disk.FS {
+	return func(i int, m *disk.Mem) disk.FS {
+		if i != 0 {
+			return m
+		}
+		return disk.NewFaulty(m, func() {}, func(op disk.Op) disk.Decision {
+			if op.Kind == disk.OpSyncDir && *on {
+				return disk.Decision{Err: disk.ErrIO}
+			}
+			return disk.Decision{}
+		})
+	}
+}
+
+// A replica that cannot be created marks its disk suspect and the write goes
+// on a new volume placed on other disks.
+func testReplicaCreateFailureRetriesElsewhere(t *testing.T) {
+	on := true
+	r := newRigWith(t, 4, Config{DefaultShards: 1}, failCreate(&on))
+	r.want(r.put("/b/c/a", []byte("x")), 201)
+	if g := r.do("GET", "/b/c/a", nil); g.code != 200 || string(g.body) != "x" {
+		t.Fatalf("read back: %d %q", g.code, g.body)
+	}
+	if r.n.Metrics().Snapshot().Counters["append_retries"] == 0 {
+		t.Fatal("no retry recorded")
+	}
+	if len(r.alarm.Active()) == 0 {
+		t.Fatal("no alarm for the failed replica")
+	}
+	vs, _ := r.cat.ListShardVolumes(context.Background(), "c", 0)
+	for _, v := range vs {
+		if v.State == catalogue.VolumeOpen && len(v.Replicas) != ReplicaCount {
+			t.Fatalf("open volume has %d replicas", len(v.Replicas))
+		}
+	}
+}
+
+// With no spare disk the client gets 503 with Retry-After, never 500.
+func testReplicaCreateFailureWithoutSpareDisk(t *testing.T) {
+	on := true
+	r := newRigWith(t, 3, Config{DefaultShards: 1}, failCreate(&on))
+	res := r.put("/b/c/a", []byte("x"))
+	r.want(res, 503)
+	if res.h.Get("Retry-After") == "" {
+		t.Fatal("503 without Retry-After")
+	}
+	on = false
+	r.clk.Advance(suspectFor)
+	r.want(r.put("/b/c/a", []byte("x")), 201)
+}
+
+func TestReplicaCreateFailureRetriesElsewhere(t *testing.T) {
+	eachBackend(t, testReplicaCreateFailureRetriesElsewhere)
+}
+func TestReplicaCreateFailureWithoutSpareDisk(t *testing.T) {
+	eachBackend(t, testReplicaCreateFailureWithoutSpareDisk)
+}
