@@ -1,0 +1,203 @@
+package sim
+
+import (
+	"context"
+	"crypto/sha256"
+	"net/http"
+	"strings"
+	"testing"
+
+	"storage4/catalogue"
+	"storage4/disk"
+	"storage4/volume"
+)
+
+// Negative tests: every check must be able to fail. Each breaks the system
+// on purpose and asserts the matching check fires.
+
+func newWorld(t *testing.T) *World {
+	t.Helper()
+	w, err := New(Config{Seed: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(w.Close)
+	return w
+}
+
+// fill writes enough to bk0 to rotate volumes, so that sealed ones exist.
+func fill(t *testing.T, w *World) {
+	t.Helper()
+	for i := range 14 {
+		if err := w.put("bk0", "dir/f"+string(rune('0'+i%4)), []byte(strings.Repeat("x", 6000)+string(rune('a'+i)))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.quiesce()
+}
+
+func sealedVolume(t *testing.T, w *World) (catalogue.Volume, string) {
+	t.Helper()
+	for s := range 2 {
+		vols, err := w.cat.ListShardVolumes(context.Background(), "bk0", s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range vols {
+			if v.State == catalogue.VolumeSealed && v.RecordCount > 0 {
+				return v, volume.Path("bk0", uint64(v.ID))
+			}
+		}
+	}
+	t.Fatal("no sealed volume")
+	return catalogue.Volume{}, ""
+}
+
+func poke(t *testing.T, m *disk.Mem, path string, off int64) {
+	t.Helper()
+	f, err := m.OpenFile(path, disk.Write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := f.ReadAt(b[:], off); err != nil {
+		t.Fatal(err)
+	}
+	b[0] ^= 0xff
+	if _, err := f.WriteAt(b[:], off); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+}
+
+func wantErr(t *testing.T, err error, substr string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), substr) {
+		t.Fatalf("want an error containing %q, got %v", substr, err)
+	}
+}
+
+func TestCleanWorldPasses(t *testing.T) {
+	w := newWorld(t)
+	fill(t, w)
+	w.full = true
+	if err := w.CheckAll(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCheckFiresOnReplicaDivergence(t *testing.T) {
+	w := newWorld(t)
+	fill(t, w)
+	v, path := sealedVolume(t, w)
+	poke(t, w.diskMem[v.Replicas[1].Disk], path, 100) // inside the committed part
+	w.full = true
+	wantErr(t, w.checkVolumes(), "invariant 7") // the scan of the damaged replica no longer ends in its seal
+}
+
+func TestCheckFiresOnSealedVolumeChange(t *testing.T) {
+	w := newWorld(t)
+	fill(t, w)
+	w.full = true
+	if err := w.CheckAll(); err != nil {
+		t.Fatal(err)
+	}
+	// A sealed replica whose bytes differ from what was seen when it was
+	// first checked (the check records a hash per sealed replica).
+	for k := range w.sealedHash {
+		w.sealedHash[k] = [32]byte{1}
+	}
+	wantErr(t, w.checkVolumes(), "changed after sealing")
+}
+
+func TestCheckFiresOnSeqReuse(t *testing.T) {
+	w := newWorld(t)
+	fill(t, w)
+	v, path := sealedVolume(t, w)
+	data, err := readFile(w.diskMem[v.Replicas[0].Disk], path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkSeqs(data); err != nil {
+		t.Fatalf("intact file: %v", err)
+	}
+	// A volume whose seal does not match the catalogue is reported (the scan
+	// itself already refuses non-increasing seqs, so the file's valid prefix
+	// ends there and the seal check fires).
+	poke(t, w.diskMem[v.Replicas[0].Disk], path, 150)
+	for _, r := range v.Replicas[1:] {
+		poke(t, w.diskMem[r.Disk], path, 150)
+	}
+	w.full = true
+	wantErr(t, w.checkVolumes(), "invariant")
+}
+
+func TestCheckFiresOnForeignLeaseHolder(t *testing.T) {
+	w := newWorld(t)
+	if err := w.put("bk0", "dir/f0", []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	sn := w.home("bk0")
+	st := sn.n.DebugState()
+	if len(st.OpenVolumes) == 0 {
+		t.Fatal("no open volume")
+	}
+	v := st.OpenVolumes[0]
+	ctx := context.Background()
+	o, ok, err := w.cat.ShardOwner(ctx, v.Bucket, v.Shard)
+	if err != nil || !ok {
+		t.Fatalf("owner: %v %v", ok, err)
+	}
+	l := catalogue.Lease{Bucket: v.Bucket, Shard: v.Shard, Node: o.Node, Generation: o.Generation}
+	if err := w.cat.ReleaseShard(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	other := w.nodes[1]
+	if other == sn {
+		other = w.nodes[2]
+	}
+	if _, err := w.cat.AcquireShard(ctx, v.Bucket, v.Shard, other.id, nodeTTL); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, w.checkLeases(), "invariant 4")
+}
+
+func TestCheckFiresOnResumedVolume(t *testing.T) {
+	w := newWorld(t)
+	if err := w.put("bk0", "dir/f0", []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	sn := w.home("bk0")
+	had := map[uint64]bool{}
+	for _, v := range sn.n.DebugState().OpenVolumes {
+		had[v.ID] = true
+	}
+	// "Restart" without sealing: the same volume is still open.
+	wantErr(t, w.checkRestarted(sn, had), "invariant 6")
+}
+
+func TestOracleFires(t *testing.T) {
+	w := newWorld(t)
+	if err := w.put("bk0", "dir/f0", []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	m := w.nm("bk0", "dir/f0")
+	good := *m.latest
+
+	// Invariant 3: 201 for content identical to the latest.
+	wantErr(t, w.applyPut(m, good, true, http.StatusCreated), "invariant 3")
+	// 200 for content that is not the latest.
+	other := sha256.Sum256([]byte("other"))
+	wantErr(t, w.applyPut(m, other, false, http.StatusOK), "invariant 3")
+
+	// Invariant 1: an acknowledged name that reads as 404.
+	wantErr(t, w.applyGet("bk0", "dir/f0", m, response{code: http.StatusNotFound}), "invariant 1")
+	// Invariant 2: a GET that returns something never written.
+	wantErr(t, w.applyGet("bk0", "dir/f0", m, response{code: http.StatusOK, body: []byte("garbage")}), "invariants 1/2")
+	// And the live node still agrees with the oracle.
+	if err := w.get("bk0", "dir/f0"); err != nil {
+		t.Fatal(err)
+	}
+	m.latest = &other // the oracle is now wrong about the latest version
+	wantErr(t, w.sweep(), "invariants 1/2")
+}

@@ -1,0 +1,362 @@
+package sim
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net/http"
+	"strings"
+	"time"
+
+	"storage4/disk"
+)
+
+type sha = [32]byte
+
+// nameModel is the oracle's knowledge of one file name. latest is the
+// newest acknowledged content (nil: none yet). unknown holds contents of
+// PUTs that failed without an answer: each may or may not have been stored,
+// but only after latest.
+type nameModel struct {
+	latest  *sha
+	unknown map[sha]bool
+}
+
+func (m *nameModel) certain() bool { return m.latest != nil && len(m.unknown) == 0 }
+
+// A PUT that failed without an answer may have been stored, and may become
+// visible later; the node makes no promise either way (docs/sim.md §4).
+
+func (w *World) key(bucket, name string) string { return bucket + "/" + name }
+
+func (w *World) nm(bucket, name string) *nameModel {
+	k := w.key(bucket, name)
+	m := w.model[k]
+	if m == nil {
+		m = &nameModel{unknown: map[sha]bool{}}
+		w.model[k] = m
+	}
+	return m
+}
+
+// content makes a deterministic payload of varying size.
+func (w *World) content() []byte {
+	w.counter++
+	size := 100 + w.rng.IntN(6000)
+	if w.rng.IntN(20) == 0 {
+		size = 8000 + w.rng.IntN(10000)
+	}
+	seed := fmt.Sprintf("seed=%d ctr=%d;", w.cfg.Seed, w.counter)
+	return []byte(strings.Repeat(seed, size/len(seed)+1)[:size])
+}
+
+func (w *World) pickName() (bucket, name string) {
+	bucket = w.buckets[w.rng.IntN(len(w.buckets))]
+	return bucket, fmt.Sprintf("dir/f%d", w.rng.IntN(w.cfg.Names))
+}
+
+// put sends a PUT and updates the oracle. It returns an error on a
+// violation visible in the answer itself (invariant 3 and ack semantics).
+func (w *World) put(bucket, name string, body []byte) error {
+	sn := w.home(bucket)
+	m := w.nm(bucket, name)
+	h := sha256.Sum256(body)
+	w.bodies[h] = body
+	certainBefore := m.certain()
+	identicalToLatest := certainBefore && *m.latest == h
+	r := w.call(sn, http.MethodPut, bucket, name, body)
+	w.note("PUT %s/%s node=%s len=%d -> %d", bucket, name, sn.name, len(body), r.code)
+	return w.applyPut(m, h, identicalToLatest, r.code)
+}
+
+func (w *World) applyPut(m *nameModel, h sha, identicalToLatest bool, code int) error {
+	switch code {
+	case http.StatusCreated:
+		if identicalToLatest {
+			return fmt.Errorf("invariant 3: PUT identical to the latest version answered 201 (stored a duplicate)")
+		}
+		m.latest, m.unknown = &h, map[sha]bool{}
+	case http.StatusOK:
+		if !(m.latest != nil && *m.latest == h) && !m.unknown[h] {
+			return fmt.Errorf("invariant 3: PUT answered 200 (identical) but the content is not the latest version")
+		}
+		m.latest, m.unknown = &h, map[sha]bool{}
+	default:
+		m.unknown[h] = true
+	}
+	return nil
+}
+
+// get sends a GET and checks the answer against the oracle (invariants 1, 2).
+func (w *World) get(bucket, name string) error {
+	sn := w.home(bucket)
+	m := w.nm(bucket, name)
+	r := w.call(sn, http.MethodGet, bucket, name, nil)
+	w.note("GET %s/%s node=%s -> %d", bucket, name, sn.name, r.code)
+	return w.applyGet(bucket, name, m, r)
+}
+
+func (w *World) applyGet(bucket, name string, m *nameModel, r response) error {
+	switch {
+	case r.code == http.StatusOK:
+		h := sha256.Sum256(r.body)
+		if !(m.latest != nil && *m.latest == h) && !m.unknown[h] {
+			want := -1
+			if m.latest != nil {
+				want = len(w.bodies[*m.latest])
+			}
+			return fmt.Errorf("invariants 1/2: GET %s/%s returned content (%d bytes) that is neither the latest acknowledged version (%d bytes) nor an unacknowledged newer one (%d candidates)", bucket, name, len(r.body), want, len(m.unknown))
+		}
+		// Observing an unacknowledged content makes it the latest we know of,
+		// but a failed PUT may surface later, so the other unknowns stay
+		// possible until a newer PUT is acknowledged.
+		if m.latest == nil || *m.latest != h {
+			m.latest = &h
+			delete(m.unknown, h)
+		}
+	case r.code == http.StatusNotFound:
+		if m.latest != nil {
+			return fmt.Errorf("invariant 1: acknowledged %s/%s is gone (404)", bucket, name)
+		}
+	}
+	return nil
+}
+
+// sweep reads every acknowledged name back.
+func (w *World) sweep() error {
+	for _, b := range w.buckets {
+		for i := range w.cfg.Names {
+			name := fmt.Sprintf("dir/f%d", i)
+			if m := w.model[w.key(b, name)]; m != nil && m.latest != nil {
+				if err := w.get(b, name); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// ---- faults ----
+
+// subRng derives an independent seeded generator.
+func (w *World) subRng(n uint64) *rand.Rand {
+	return rand.New(rand.NewPCG(w.cfg.Seed^0x9e3779b97f4a7c15, n+uint64(w.stepNo)<<20))
+}
+
+var errSimFsync = errors.New("sim: fsync failed")
+
+// armDisk makes one operation of kind k on one disk fail, once, the n-th
+// time it happens.
+func (w *World) armDisk(sn *simNode, d int, k disk.OpKind, n int) {
+	count := 0
+	sn.flts[d].SetInjector(func(op disk.Op) disk.Decision {
+		if op.Kind != k {
+			return disk.Decision{}
+		}
+		count++
+		if count != n {
+			return disk.Decision{}
+		}
+		switch k {
+		case disk.OpSync:
+			return disk.Decision{Err: errSimFsync, DropUnsynced: true}
+		case disk.OpWrite:
+			return disk.Decision{Err: disk.ErrNoSpace, Short: op.Len / 2}
+		}
+		return disk.Decision{Err: fmt.Errorf("sim: %v failed", k)}
+	})
+}
+
+func (w *World) diskFault() {
+	sn := w.nodes[w.rng.IntN(len(w.nodes))]
+	d := w.rng.IntN(len(sn.flts))
+	k := []disk.OpKind{disk.OpSync, disk.OpWrite, disk.OpRead}[w.rng.IntN(3)]
+	n := 1 + w.rng.IntN(6)
+	w.armDisk(sn, d, k, n)
+	w.note("FAULT disk node=%s disk=%d kind=%v at=%d", sn.name, d, k, n)
+}
+
+// kill ends the node's process without Stop semantics: its catalogue and
+// disks go dead first, so the zombie shutdown can touch neither; then every
+// disk crashes (unsynced data is lost or torn).
+func (w *World) kill(sn *simNode) {
+	sn.cat.dead.Store(true)
+	for _, f := range sn.flts {
+		f.SetInjector(func(disk.Op) disk.Decision { return disk.Decision{Err: errors.New("sim: process is dead")} })
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	_ = sn.n.Stop(ctx) // errors expected
+	cancel()
+	sn.n = nil
+	w.drainStale()
+	for i, m := range sn.mems {
+		rg := w.subRng(uint64(sn.idx*100 + i))
+		m.Crash(rg, disk.CrashAny)
+		sn.flts[i].Restart()
+		sn.flts[i].SetInjector(nil)
+	}
+}
+
+// drainStale lets the clock waiter a stopped node's maintenance loop left
+// behind fire, so that quiesce can count waiters exactly.
+func (w *World) drainStale() { w.advance(nodeTTL / 3) }
+
+// restart brings a killed or stopped node back. After a kill the old
+// instance must first age out of the catalogue (NodeTTL).
+func (w *World) restart(sn *simNode, afterKill bool) error {
+	if afterKill {
+		w.advance(nodeTTL + time.Second)
+	}
+	return w.startNode(sn)
+}
+
+// crashNode: arm a crash at a random disk operation of a random disk, drive
+// writes at the node so the crash lands mid-append, kill, restart, and check
+// the restart invariants (6).
+func (w *World) crashNode() error {
+	sn := w.nodes[w.rng.IntN(len(w.nodes))]
+	if w.rng.IntN(2) == 0 {
+		d := w.rng.IntN(len(sn.flts))
+		sn.flts[d].SetInjector(disk.CrashAt(1+w.rng.IntN(25), w.rng.IntN(2) == 0, func(op disk.Op) bool { return op.Kind.Mutating() }))
+		for range 1 + w.rng.IntN(3) {
+			b, name := w.pickName()
+			if w.home(b) != sn {
+				continue
+			}
+			if err := w.put(b, name, w.content()); err != nil {
+				return err
+			}
+		}
+	}
+	open := map[uint64]bool{}
+	for _, v := range sn.n.DebugState().OpenVolumes {
+		open[v.ID] = true
+	}
+	w.note("KILL node=%s open=%d", sn.name, len(open))
+	w.kill(sn)
+	if err := w.restart(sn, true); err != nil {
+		return err
+	}
+	w.quiesce()
+	return w.checkRestarted(sn, open)
+}
+
+func (w *World) cleanRestart() error {
+	sn := w.nodes[w.rng.IntN(len(w.nodes))]
+	open := map[uint64]bool{}
+	for _, v := range sn.n.DebugState().OpenVolumes {
+		open[v.ID] = true
+	}
+	w.note("RESTART node=%s open=%d", sn.name, len(open))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	err := sn.n.Stop(ctx)
+	cancel()
+	if err != nil {
+		w.note("  stop error: %v", err)
+	}
+	sn.n = nil
+	w.drainStale()
+	for _, f := range sn.flts {
+		f.SetInjector(nil)
+	}
+	if err := w.restart(sn, false); err != nil {
+		return err
+	}
+	w.quiesce()
+	return w.checkRestarted(sn, open)
+}
+
+func (w *World) outageWindow() error {
+	w.outage.Store(true)
+	w.note("OUTAGE on")
+	for range 1 + w.rng.IntN(3) {
+		b, name := w.pickName()
+		if w.rng.IntN(2) == 0 {
+			if err := w.put(b, name, w.content()); err != nil {
+				return err
+			}
+		} else if err := w.get(b, name); err != nil {
+			return err
+		}
+	}
+	w.advance(time.Duration(10+w.rng.IntN(60)) * time.Second)
+	w.outage.Store(false)
+	w.note("OUTAGE off")
+	w.advance(nodeTTL / 3)
+	return nil
+}
+
+// Step runs one random step, then checks every invariant.
+func (w *World) Step() error {
+	w.stepNo++
+	var err error
+	switch p := w.rng.IntN(100); {
+	case p < 40:
+		b, name := w.pickName()
+		err = w.put(b, name, w.content())
+	case p < 52:
+		b, name := w.pickName()
+		if m := w.nm(b, name); m.certain() {
+			err = w.put(b, name, w.bodies[*m.latest])
+			break
+		}
+		err = w.put(b, name, w.content())
+	case p < 68:
+		b, name := w.pickName()
+		err = w.get(b, name)
+	case p < 80:
+		d := time.Duration(1+w.rng.IntN(45)) * time.Second
+		if w.rng.IntN(6) == 0 {
+			d = 4 * time.Minute
+		}
+		w.note("ADVANCE %v", d)
+		w.advance(d)
+	case p < 87:
+		w.diskFault()
+	case p < 91:
+		err = w.outageWindow()
+	case p < 95:
+		err = w.cleanRestart()
+	default:
+		err = w.crashNode()
+	}
+	if err != nil {
+		return err
+	}
+	w.quiesce()
+	return w.CheckAll()
+}
+
+// Run executes cfg.Steps steps. The error names the seed, the step and the
+// trace hash, which is all that is needed to replay.
+func (w *World) Run() error {
+	fail := func(err error) error {
+		return fmt.Errorf("seed=%d step=%d trace=%016x: %w", w.cfg.Seed, w.stepNo, w.hash, err)
+	}
+	for range w.cfg.Steps {
+		if err := w.Step(); err != nil {
+			return fail(err)
+		}
+	}
+	w.full = true
+	defer func() { w.full = false }()
+	if err := w.CheckAll(); err != nil {
+		return fail(err)
+	}
+	return nil
+}
+
+// Close stops all nodes.
+func (w *World) Close() {
+	for _, sn := range w.nodes {
+		if sn.n != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			_ = sn.n.Stop(ctx)
+			cancel()
+			sn.n = nil
+		}
+	}
+}

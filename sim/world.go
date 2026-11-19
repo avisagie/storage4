@@ -1,0 +1,365 @@
+package sim
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"hash/fnv"
+	"log/slog"
+	"math/rand/v2"
+	"net/http/httptest"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"storage4/catalogue"
+	"storage4/catalogue/mem"
+	"storage4/clock"
+	"storage4/disk"
+	"storage4/node"
+)
+
+// Config describes one simulated run.
+type Config struct {
+	Seed    uint64
+	Nodes   int // default 3
+	Disks   int // per node, default 4
+	Steps   int // default 150
+	Buckets int // default 4 (bucket i lives on node i mod Nodes)
+	Names   int // name pool per bucket, default 4
+}
+
+func (c Config) withDefaults() Config {
+	if c.Nodes == 0 {
+		c.Nodes = 3
+	}
+	if c.Disks == 0 {
+		c.Disks = 4
+	}
+	if c.Steps == 0 {
+		c.Steps = 150
+	}
+	if c.Buckets == 0 {
+		c.Buckets = 4
+	}
+	if c.Names == 0 {
+		c.Names = 4
+	}
+	return c
+}
+
+var simMeta = catalogue.Meta{ClusterID: [16]byte{7, 7}, ClusterName: "sim", SchemaVersion: 1, MinCompat: 1, Incarnation: 1}
+
+const nodeTTL = 30 * time.Second
+
+// nodeCat is one node's view of the shared catalogue. Mutating calls fail
+// with ErrUnavailable while the node is killed (a dead process talks to
+// nobody) or while the world has a catalogue outage.
+type nodeCat struct {
+	catalogue.Catalogue
+	w    *World
+	dead atomic.Bool
+}
+
+func (c *nodeCat) down() error {
+	if c.dead.Load() || c.w.outage.Load() {
+		return catalogue.ErrUnavailable
+	}
+	return nil
+}
+
+func (c *nodeCat) CreateBucket(ctx context.Context, name string, shards int) (catalogue.Bucket, bool, error) {
+	if err := c.down(); err != nil {
+		return catalogue.Bucket{}, false, err
+	}
+	return c.Catalogue.CreateBucket(ctx, name, shards)
+}
+
+func (c *nodeCat) GetBucket(ctx context.Context, name string) (catalogue.Bucket, error) {
+	if err := c.down(); err != nil {
+		return catalogue.Bucket{}, err
+	}
+	return c.Catalogue.GetBucket(ctx, name)
+}
+
+func (c *nodeCat) AcquireShard(ctx context.Context, b string, s int, n catalogue.NodeID, ttl time.Duration) (catalogue.Lease, error) {
+	if err := c.down(); err != nil {
+		return catalogue.Lease{}, err
+	}
+	return c.Catalogue.AcquireShard(ctx, b, s, n, ttl)
+}
+
+func (c *nodeCat) RenewShard(ctx context.Context, l catalogue.Lease) error {
+	if err := c.down(); err != nil {
+		return err
+	}
+	return c.Catalogue.RenewShard(ctx, l)
+}
+
+func (c *nodeCat) ReleaseShard(ctx context.Context, l catalogue.Lease) error {
+	if err := c.down(); err != nil {
+		return err
+	}
+	return c.Catalogue.ReleaseShard(ctx, l)
+}
+
+func (c *nodeCat) OpenVolume(ctx context.Context, l catalogue.Lease, p catalogue.OpenParams) (catalogue.Volume, error) {
+	if err := c.down(); err != nil {
+		return catalogue.Volume{}, err
+	}
+	return c.Catalogue.OpenVolume(ctx, l, p)
+}
+
+func (c *nodeCat) BeginSeal(ctx context.Context, l catalogue.Lease, id catalogue.VolumeID) (uint32, error) {
+	if err := c.down(); err != nil {
+		return 0, err
+	}
+	return c.Catalogue.BeginSeal(ctx, l, id)
+}
+
+func (c *nodeCat) FinishSeal(ctx context.Context, l catalogue.Lease, id catalogue.VolumeID, epoch uint32, committed int64, records uint32) error {
+	if err := c.down(); err != nil {
+		return err
+	}
+	return c.Catalogue.FinishSeal(ctx, l, id, epoch, committed, records)
+}
+
+func (c *nodeCat) ListShardVolumes(ctx context.Context, b string, s int) ([]catalogue.Volume, error) {
+	if err := c.down(); err != nil {
+		return nil, err
+	}
+	return c.Catalogue.ListShardVolumes(ctx, b, s)
+}
+
+func (c *nodeCat) SetReplicaState(ctx context.Context, id catalogue.VolumeID, d catalogue.DiskID, s catalogue.ReplicaState) error {
+	if err := c.down(); err != nil {
+		return err
+	}
+	return c.Catalogue.SetReplicaState(ctx, id, d, s)
+}
+
+func (c *nodeCat) Heartbeat(ctx context.Context, n catalogue.NodeBeat, d []catalogue.DiskBeat) (catalogue.Meta, error) {
+	if err := c.down(); err != nil {
+		return catalogue.Meta{}, err
+	}
+	return c.Catalogue.Heartbeat(ctx, n, d)
+}
+
+func (c *nodeCat) Goodbye(ctx context.Context, n catalogue.NodeID, inst [16]byte) error {
+	if c.dead.Load() {
+		return catalogue.ErrUnavailable
+	}
+	return c.Catalogue.Goodbye(ctx, n, inst)
+}
+
+// logSink collects the nodes' log output for failure reports.
+type logSink struct {
+	mu sync.Mutex
+	b  []byte
+}
+
+func (l *logSink) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.b = append(l.b, p...)
+	return len(p), nil
+}
+
+// Logs returns what the nodes logged at warning level or above.
+func (w *World) Logs() string {
+	w.logs.mu.Lock()
+	defer w.logs.mu.Unlock()
+	return string(w.logs.b)
+}
+
+type simNode struct {
+	idx   int
+	name  string
+	id    catalogue.NodeID
+	mems  []*disk.Mem
+	flts  []*disk.Faulty
+	cat   *nodeCat
+	n     *node.Node
+	start int // number of Starts so far, seeds the node's random source
+}
+
+// World is one simulated cluster plus the client oracle.
+type World struct {
+	cfg    Config
+	rng    *rand.Rand
+	clk    *clock.Fake
+	cat    *mem.Catalogue
+	outage atomic.Bool
+	nodes  []*simNode
+
+	diskMem map[catalogue.DiskID]*disk.Mem
+
+	buckets []string
+	model   map[string]*nameModel // "bucket/name"
+	counter int
+	bodies  map[sha][]byte
+
+	sealedHash map[string][32]byte // "vol/disk" -> sha of a sealed replica file
+	sealedLen  map[catalogue.VolumeID]int64
+
+	logs          logSink
+	stepNo        int
+	unleased      map[uint64]int64 // open volumes seen without a lease, with their committed length
+	sealedChecked map[catalogue.VolumeID]int
+	full          bool // check every sealed volume now
+	trace         []string
+	hash          uint64
+}
+
+// Hash is the FNV-1a hash of the trace so far.
+func (w *World) Hash() uint64 { return w.hash }
+
+// Trace returns the recorded steps.
+func (w *World) Trace() []string { return w.trace }
+
+func (w *World) note(format string, a ...any) {
+	s := fmt.Sprintf(format, a...)
+	w.trace = append(w.trace, fmt.Sprintf("%d: %s", w.stepNo, s))
+	h := fnv.New64a()
+	_, _ = fmt.Fprintf(h, "%d|%s", w.hash, s)
+	w.hash = h.Sum64()
+}
+
+// New builds the cluster and starts all nodes.
+func New(cfg Config) (*World, error) {
+	cfg = cfg.withDefaults()
+	w := &World{cfg: cfg, rng: rand.New(rand.NewPCG(cfg.Seed, 0x5eed)),
+		clk:           clock.NewFake(time.Date(2026, 11, 19, 8, 0, 0, 0, time.UTC)),
+		diskMem:       map[catalogue.DiskID]*disk.Mem{},
+		model:         map[string]*nameModel{},
+		bodies:        map[sha][]byte{},
+		sealedHash:    map[string][32]byte{},
+		sealedChecked: map[catalogue.VolumeID]int{},
+		sealedLen:     map[catalogue.VolumeID]int64{}}
+	w.cat = mem.New(w.clk, simMeta, catalogue.Options{NodeTTL: nodeTTL})
+	ctx := context.Background()
+	for i := range cfg.Nodes {
+		sn := &simNode{idx: i, name: fmt.Sprintf("n%d", i+1)}
+		sn.cat = &nodeCat{Catalogue: w.cat, w: w}
+		id, err := w.cat.AssignNodeID(ctx, sn.name)
+		if err != nil {
+			return nil, err
+		}
+		sn.id = id
+		for d := range cfg.Disks {
+			m := disk.NewMem(disk.MemOptions{})
+			ident := disk.Identity{ClusterID: simMeta.ClusterID, NodeID: uint16(id), DiskID: [16]byte{byte(i + 1), byte(d + 1)}}
+			if err := disk.WriteIdentity(m, ident); err != nil {
+				return nil, err
+			}
+			rg := rand.New(rand.NewPCG(cfg.Seed, uint64(i*100+d+1)))
+			sn.mems = append(sn.mems, m)
+			sn.flts = append(sn.flts, disk.NewFaulty(m, func() { m.Crash(rg, disk.CrashAny) }, nil))
+			w.diskMem[catalogue.DiskID(ident.DiskID)] = m
+		}
+		w.nodes = append(w.nodes, sn)
+	}
+	for _, sn := range w.nodes {
+		if err := w.startNode(sn); err != nil {
+			return nil, err
+		}
+	}
+	for i := range cfg.Buckets {
+		w.buckets = append(w.buckets, fmt.Sprintf("bk%d", i))
+	}
+	w.quiesce()
+	return w, nil
+}
+
+func (w *World) nodeConfig(sn *simNode) node.Config {
+	return node.Config{NodeName: sn.name, DefaultShards: 2, LeaseTTL: nodeTTL,
+		VolumeMaxSize: 48 << 10, AllowSmallVolumes: true, VolumeIdle: 3 * time.Minute}
+}
+
+func (w *World) startNode(sn *simNode) error {
+	sn.start++
+	sn.cat.dead.Store(false)
+	fss := make([]disk.FS, len(sn.flts))
+	for i, f := range sn.flts {
+		fss[i] = f
+	}
+	seed := [32]byte{byte(sn.idx), byte(sn.start)}
+	for i := 0; i < 8; i++ {
+		seed[8+i] = byte(w.cfg.Seed >> (8 * i))
+	}
+	n, err := node.Start(context.Background(), w.nodeConfig(sn), node.Deps{
+		Clock: w.clk, Rand: rand.NewChaCha8(seed), Disks: fss, Catalogue: sn.cat,
+		Logger: slog.New(slog.NewTextHandler(&w.logs, &slog.HandlerOptions{Level: slog.LevelWarn}))})
+	if err != nil {
+		return fmt.Errorf("start %s: %w", sn.name, err)
+	}
+	sn.n = n
+	return nil
+}
+
+func (w *World) live() int {
+	c := 0
+	for _, sn := range w.nodes {
+		if sn.n != nil {
+			c++
+		}
+	}
+	return c
+}
+
+// quiesce waits until no goroutine of any live node is doing work: every
+// maintenance loop is blocked on the fake clock. Requests are synchronous,
+// so nothing else can be running between steps.
+func (w *World) quiesce() {
+	want := w.live()
+	for i := 0; i < 50_000_000; i++ {
+		if w.clk.Waiters() == want {
+			return
+		}
+		runtime.Gosched()
+	}
+	panic(fmt.Sprintf("sim: no quiescence: %d waiters, want %d", w.clk.Waiters(), want))
+}
+
+// advance moves the clock in chunks of at most a third of the lease TTL, so
+// every maintenance loop ticks at least once per chunk.
+func (w *World) advance(d time.Duration) {
+	for d > 0 {
+		c := min(d, nodeTTL/3)
+		w.clk.Advance(c)
+		w.quiesce()
+		d -= c
+	}
+}
+
+type response struct {
+	code int
+	body []byte
+}
+
+func (w *World) call(sn *simNode, method, bucket, name string, body []byte) response {
+	path := "/b/" + bucket
+	if name != "" {
+		path += "/" + name
+	}
+	var rd *bytes.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	} else {
+		rd = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequest(method, path, rd)
+	rec := httptest.NewRecorder()
+	sn.n.Handler().ServeHTTP(rec, req)
+	return response{code: rec.Code, body: rec.Body.Bytes()}
+}
+
+func (w *World) home(bucket string) *simNode {
+	for i, b := range w.buckets {
+		if b == bucket {
+			return w.nodes[i%len(w.nodes)]
+		}
+	}
+	panic("sim: unknown bucket " + bucket)
+}

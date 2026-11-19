@@ -22,6 +22,13 @@ build:
 version:
 	@scripts/version.sh
 
+.PHONY: sim-sweep
+# Many more seeds than `make check` runs: make sim-sweep SEEDS=2000 START=1000
+SEEDS ?= 1000
+START ?= 1
+sim-sweep:
+	SIM_SEEDS=$(SEEDS) SIM_START=$(START) go test -run TestSeeds -timeout 30m ./sim
+
 .PHONY: pg-start pg-stop
 pg-start:
 	scripts/pg-start.sh
