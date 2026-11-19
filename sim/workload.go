@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"storage4/disk"
+	tmem "storage4/transport/mem"
 )
 
 type sha = [32]byte
@@ -60,14 +61,17 @@ func (w *World) pickName() (bucket, name string) {
 // put sends a PUT and updates the oracle. It returns an error on a
 // violation visible in the answer itself (invariant 3 and ack semantics).
 func (w *World) put(bucket, name string, body []byte) error {
-	sn := w.home(bucket)
+	sn := w.entry()
 	m := w.nm(bucket, name)
 	h := sha256.Sum256(body)
 	w.bodies[h] = body
 	certainBefore := m.certain()
 	identicalToLatest := certainBefore && *m.latest == h
-	r := w.call(sn, http.MethodPut, bucket, name, body)
+	r, rerr := w.routed(sn, http.MethodPut, bucket, name, body)
 	w.note("PUT %s/%s node=%s len=%d -> %d", bucket, name, sn.name, len(body), r.code)
+	if rerr != nil {
+		return rerr
+	}
 	return w.applyPut(m, h, identicalToLatest, r.code)
 }
 
@@ -91,10 +95,13 @@ func (w *World) applyPut(m *nameModel, h sha, identicalToLatest bool, code int) 
 
 // get sends a GET and checks the answer against the oracle (invariants 1, 2).
 func (w *World) get(bucket, name string) error {
-	sn := w.home(bucket)
+	sn := w.entry()
 	m := w.nm(bucket, name)
-	r := w.call(sn, http.MethodGet, bucket, name, nil)
+	r, rerr := w.routed(sn, http.MethodGet, bucket, name, nil)
 	w.note("GET %s/%s node=%s -> %d", bucket, name, sn.name, r.code)
+	if rerr != nil {
+		return rerr
+	}
 	return w.applyGet(bucket, name, m, r)
 }
 
@@ -223,7 +230,7 @@ func (w *World) crashNode() error {
 		sn.flts[d].SetInjector(disk.CrashAt(1+w.rng.IntN(25), w.rng.IntN(2) == 0, func(op disk.Op) bool { return op.Kind.Mutating() }))
 		for range 1 + w.rng.IntN(3) {
 			b, name := w.pickName()
-			if w.home(b) != sn {
+			if w.ownerOf(b, name) != sn.idx {
 				continue
 			}
 			if err := w.put(b, name, w.content()); err != nil {
@@ -289,6 +296,44 @@ func (w *World) outageWindow() error {
 	return nil
 }
 
+// netFault injects a network fault between two nodes: one lost request, one
+// lost response, one duplicated request, or a partition for a few requests.
+func (w *World) netFault() error {
+	if len(w.nodes) < 2 {
+		return nil
+	}
+	a := w.rng.IntN(len(w.nodes))
+	b := (a + 1 + w.rng.IntN(len(w.nodes)-1)) % len(w.nodes)
+	from, to := w.nodes[a].id, w.nodes[b].id
+	switch k := w.rng.IntN(4); k {
+	case 0, 1, 2:
+		f := []tmem.Fault{tmem.DropRequest, tmem.DropResponse, tmem.Duplicate}[k]
+		w.net.Inject(from, to, f)
+		w.note("NET %v %s->%s", f, w.nodes[a].name, w.nodes[b].name)
+	default:
+		w.net.Cut(from, to)
+		if w.rng.IntN(2) == 0 {
+			w.net.Cut(to, from)
+		}
+		w.note("NET partition %s|%s", w.nodes[a].name, w.nodes[b].name)
+		for range 1 + w.rng.IntN(4) {
+			bk, name := w.pickName()
+			var err error
+			if w.rng.IntN(2) == 0 {
+				err = w.put(bk, name, w.content())
+			} else {
+				err = w.get(bk, name)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		w.net.Heal()
+		w.note("NET healed")
+	}
+	return nil
+}
+
 // Step runs one random step, then checks every invariant.
 func (w *World) Step() error {
 	w.stepNo++
@@ -314,11 +359,13 @@ func (w *World) Step() error {
 		}
 		w.note("ADVANCE %v", d)
 		w.advance(d)
-	case p < 87:
+	case p < 85:
 		w.diskFault()
 	case p < 91:
+		err = w.netFault()
+	case p < 94:
 		err = w.outageWindow()
-	case p < 95:
+	case p < 97:
 		err = w.cleanRestart()
 	default:
 		err = w.crashNode()

@@ -21,6 +21,7 @@ type counters struct {
 	volumesSealed, fsyncs, fsyncNanos           atomic.Uint64
 	indexRebuilds, appendRetries, bucketDeletes atomic.Uint64
 	forwards, forwardErrors, misdirected        atomic.Uint64
+	ownerRequests                               atomic.Uint64 // object requests executed here, as the shard owner
 }
 
 func (c *counters) snapshot() map[string]uint64 {
@@ -40,5 +41,6 @@ func (c *counters) snapshot() map[string]uint64 {
 		"forwards":          c.forwards.Load(),
 		"forward_errors":    c.forwardErrors.Load(),
 		"misdirected":       c.misdirected.Load(),
+		"owner_requests":    c.ownerRequests.Load(),
 	}
 }

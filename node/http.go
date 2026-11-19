@@ -284,6 +284,7 @@ func (n *Node) deleteBucket(ctx context.Context, w http.ResponseWriter, bucket s
 // ---- PUT ----
 
 func (n *Node) handlePut(ctx context.Context, w http.ResponseWriter, r *http.Request, bucket, name string) {
+	n.cnt.ownerRequests.Add(1)
 	var req putRequest
 	if err := parseConditions(r, &req); err != nil {
 		n.cnt.putsRejected.Add(1)
@@ -524,6 +525,7 @@ func (n *Node) lookupName(ctx context.Context, bucket, name string, excl exclusi
 }
 
 func (n *Node) handleGet(ctx context.Context, w http.ResponseWriter, r *http.Request, bucket, name string) {
+	n.cnt.ownerRequests.Add(1)
 	excl := exclusions{}
 	for {
 		f, err := n.lookupName(ctx, bucket, name, excl)
@@ -610,6 +612,7 @@ func readOK(err error) bool {
 }
 
 func (n *Node) handleMeta(ctx context.Context, w http.ResponseWriter, bucket, name string) {
+	n.cnt.ownerRequests.Add(1)
 	f, err := n.lookupName(ctx, bucket, name, nil)
 	if err != nil {
 		n.fail(w, err)

@@ -137,7 +137,7 @@ func TestCheckFiresOnForeignLeaseHolder(t *testing.T) {
 	if err := w.put("bk0", "dir/f0", []byte("hello")); err != nil {
 		t.Fatal(err)
 	}
-	sn := w.home("bk0")
+	sn := w.nodes[w.ownerOf("bk0", "dir/f0")]
 	st := sn.n.DebugState()
 	if len(st.OpenVolumes) == 0 {
 		t.Fatal("no open volume")
@@ -167,7 +167,7 @@ func TestCheckFiresOnResumedVolume(t *testing.T) {
 	if err := w.put("bk0", "dir/f0", []byte("hello")); err != nil {
 		t.Fatal(err)
 	}
-	sn := w.home("bk0")
+	sn := w.nodes[w.ownerOf("bk0", "dir/f0")]
 	had := map[uint64]bool{}
 	for _, v := range sn.n.DebugState().OpenVolumes {
 		had[v.ID] = true
@@ -200,4 +200,38 @@ func TestOracleFires(t *testing.T) {
 	}
 	m.latest = &other // the oracle is now wrong about the latest version
 	wantErr(t, w.sweep(), "invariants 1/2")
+}
+
+func TestRoutingChecksFire(t *testing.T) {
+	names := []string{"a", "b", "c"}
+	mk := func() routeCounters { return routeCounters{make([]uint64, 3), make([]uint64, 3)} }
+
+	ok := mk()
+	ok.forwards[0], ok.owned[1] = 1, 1
+	if err := checkRouting(0, ok, 1, names); err != nil {
+		t.Fatalf("a normal forward is fine: %v", err)
+	}
+
+	// Invariant 10: a node other than the entry node relays (a forwarded
+	// request was forwarded again).
+	chain := mk()
+	chain.forwards[0], chain.forwards[1] = 1, 1
+	wantErr(t, checkRouting(0, chain, 2, names), "invariant 10")
+
+	// Invariant 10: more than two relays for one client request.
+	loop := mk()
+	loop.forwards[0] = 3
+	wantErr(t, checkRouting(0, loop, 1, names), "invariant 10")
+
+	// Invariant 11: a node executes as owner while another holds the lease.
+	wrong := mk()
+	wrong.owned[2] = 1
+	wantErr(t, checkRouting(0, wrong, 1, names), "invariant 11")
+
+	// No lease holder after the request (a read of an empty shard): allowed anywhere.
+	none := mk()
+	none.owned[2] = 1
+	if err := checkRouting(0, none, -1, names); err != nil {
+		t.Fatalf("unowned shard: %v", err)
+	}
 }

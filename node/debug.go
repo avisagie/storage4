@@ -17,11 +17,14 @@ type DebugVolume struct {
 type DebugState struct {
 	NodeID      uint16
 	OpenVolumes []DebugVolume // sorted by volume ID
+	// Forwards counts requests this node relayed to a peer; OwnerRequests
+	// counts object requests it executed itself (as the shard owner).
+	Forwards, OwnerRequests uint64
 }
 
 // DebugState returns the snapshot.
 func (n *Node) DebugState() DebugState {
-	st := DebugState{NodeID: uint16(n.nodeID)}
+	st := DebugState{NodeID: uint16(n.nodeID), Forwards: n.cnt.forwards.Load(), OwnerRequests: n.cnt.ownerRequests.Load()}
 	for _, ov := range n.openVolumes() {
 		dv := DebugVolume{ID: ov.id, Bucket: ov.vol.Bucket, Shard: ov.vol.Shard, Number: ov.vol.VolumeNumber}
 		for _, r := range ov.reps {

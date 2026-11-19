@@ -80,7 +80,8 @@ func (n *Node) internalHandler() http.Handler {
 // (docs/transport.md §2): the lease holder; the node that wrote the shard's
 // volumes; for a shard with neither, the allocation policy's choice. On the
 // owner side (forwarded) the last rule is "me": the sender already chose.
-func (n *Node) resolve(ctx context.Context, b catalogue.Bucket, idx int, forwarded, fresh bool) (catalogue.NodeID, error) {
+// Only PUT triggers the allocation decision.
+func (n *Node) resolve(ctx context.Context, b catalogue.Bucket, idx int, write, forwarded, fresh bool) (catalogue.NodeID, error) {
 	key := shardKey{b.Name, idx}
 	now := n.d.Clock.Now()
 	if !forwarded && !fresh {
@@ -115,7 +116,11 @@ func (n *Node) resolve(ctx context.Context, b catalogue.Bucket, idx int, forward
 		}
 		return remember(t)
 	}
-	if forwarded {
+	// A shard with neither lease nor volumes. The answer is not cached: it is
+	// only a decision for the first write, and once that write has created the
+	// lease or a volume, rules 1 and 2 take over. A read of such a shard is
+	// "not found" wherever it is asked, so it stays here.
+	if forwarded || !write {
 		return n.nodeID, nil
 	}
 	disks, err := cat.Disks(ctx)
@@ -144,7 +149,7 @@ func (n *Node) resolve(ctx context.Context, b catalogue.Bucket, idx int, forward
 	if !ok {
 		t = n.nodeID // nobody eligible: our own handler reports the shortage
 	}
-	return remember(t)
+	return t, nil
 }
 
 func isLive(live []catalogue.NodeInfo, id catalogue.NodeID) bool {
@@ -164,8 +169,14 @@ func (n *Node) routeObject(w http.ResponseWriter, r *http.Request, bucket, name 
 	}
 	ctx := r.Context()
 	b, err := n.bucket(ctx, bucket, r.Method == http.MethodPut)
-	if err != nil || b.State == catalogue.BucketDeleted {
-		return false // the local handler reports the bucket's state
+	switch {
+	case errors.Is(err, catalogue.ErrBucketNotFound), err == nil && b.State == catalogue.BucketDeleted:
+		return false // the local handler reports the bucket's state (404, 410)
+	case err != nil:
+		// Without the bucket we cannot tell who owns the shard; do not
+		// guess and serve it here.
+		n.fail(w, err)
+		return true
 	}
 	si, err := names.Shard(name, uint32(b.Shards))
 	if err != nil {
@@ -173,7 +184,7 @@ func (n *Node) routeObject(w http.ResponseWriter, r *http.Request, bucket, name 
 	}
 	idx := int(si)
 	for attempt := range 2 {
-		target, err := n.resolve(ctx, b, idx, forwarded, attempt > 0)
+		target, err := n.resolve(ctx, b, idx, r.Method == http.MethodPut, forwarded, attempt > 0)
 		if err != nil {
 			n.fail(w, err)
 			return true

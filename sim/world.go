@@ -18,6 +18,7 @@ import (
 	"storage4/clock"
 	"storage4/disk"
 	"storage4/node"
+	tmem "storage4/transport/mem"
 )
 
 // Config describes one simulated run.
@@ -190,6 +191,7 @@ type World struct {
 	rng    *rand.Rand
 	clk    *clock.Fake
 	cat    *mem.Catalogue
+	net    *tmem.Network
 	outage atomic.Bool
 	nodes  []*simNode
 
@@ -237,6 +239,7 @@ func New(cfg Config) (*World, error) {
 		sealedHash:    map[string][32]byte{},
 		sealedChecked: map[catalogue.VolumeID]int{},
 		sealedLen:     map[catalogue.VolumeID]int64{}}
+	w.net = tmem.New()
 	w.cat = mem.New(w.clk, simMeta, catalogue.Options{NodeTTL: nodeTTL})
 	ctx := context.Background()
 	for i := range cfg.Nodes {
@@ -289,7 +292,7 @@ func (w *World) startNode(sn *simNode) error {
 		seed[8+i] = byte(w.cfg.Seed >> (8 * i))
 	}
 	n, err := node.Start(context.Background(), w.nodeConfig(sn), node.Deps{
-		Clock: w.clk, Rand: rand.NewChaCha8(seed), Disks: fss, Catalogue: sn.cat,
+		Clock: w.clk, Rand: rand.NewChaCha8(seed), Disks: fss, Catalogue: sn.cat, Transport: w.net.Endpoint(sn.id),
 		Logger: slog.New(slog.NewTextHandler(&w.logs, &slog.HandlerOptions{Level: slog.LevelWarn}))})
 	if err != nil {
 		return fmt.Errorf("start %s: %w", sn.name, err)
@@ -355,11 +358,6 @@ func (w *World) call(sn *simNode, method, bucket, name string, body []byte) resp
 	return response{code: rec.Code, body: rec.Body.Bytes()}
 }
 
-func (w *World) home(bucket string) *simNode {
-	for i, b := range w.buckets {
-		if b == bucket {
-			return w.nodes[i%len(w.nodes)]
-		}
-	}
-	panic("sim: unknown bucket " + bucket)
-}
+// entry picks the node a client request enters at: any node, at random.
+// Requests for shards owned elsewhere are forwarded (docs/transport.md).
+func (w *World) entry() *simNode { return w.nodes[w.rng.IntN(len(w.nodes))] }

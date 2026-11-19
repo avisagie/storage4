@@ -253,3 +253,37 @@ func TestPartitionGives503NotWrongAnswers(t *testing.T) {
 		t.Fatalf("healed: %d %q (the partitioned put must not have been applied)", code, got)
 	}
 }
+
+// With the catalogue down the router cannot tell who owns a shard; it must
+// answer 503 and not serve the request itself.
+func TestCatalogueDownIsUnavailableNotServedLocally(t *testing.T) {
+	c := newCluster(t, 3)
+	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("data")); code != 201 {
+		t.Fatal(code)
+	}
+	o := c.owner("bk", "dir/a")
+	from := (o + 1) % 3
+	c.clk.Advance(10 * time.Second) // the receiver's cached bucket entry expires
+	down := &downCat{Catalogue: c.cat}
+	down.off = true
+	c.nodes[from].d.Catalogue = down
+	before := c.nodes[from].Metrics().Snapshot().Counters["owner_requests"]
+	if code, _ := c.do(from, "GET", "/b/bk/dir/a", nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("catalogue down: %d, want 503", code)
+	}
+	if after := c.nodes[from].Metrics().Snapshot().Counters["owner_requests"]; after != before {
+		t.Fatal("the receiver executed the request itself without knowing the owner")
+	}
+}
+
+type downCat struct {
+	catalogue.Catalogue
+	off bool
+}
+
+func (d *downCat) GetBucket(ctx context.Context, name string) (catalogue.Bucket, error) {
+	if d.off {
+		return catalogue.Bucket{}, catalogue.ErrUnavailable
+	}
+	return d.Catalogue.GetBucket(ctx, name)
+}
