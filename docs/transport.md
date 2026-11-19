@@ -1,6 +1,6 @@
 # Transport and forwarding (`transport/`, `node/`), milestone 7b
 
-Status: **design, awaiting review** (2026-11-19). Sources: design-notes §9 (write and read path), §15; `docs/api.md` §1, §6; `docs/node.md` §2, §4, §7; `docs/sim.md`. Scope of 7b: **any node accepts any request and forwards it to the shard owner.** Replica I/O between nodes (remote replicas, placement across nodes) is 7c; handover and lease loss are 7d. Nothing in 7b changes lease, epoch, seal, dedup, version-ordering or GC logic; it adds a routing step in front of the handlers that already exist.
+Status: **design, review answered 2026-11-19** (see "Review answers" at the end). Sources: design-notes §9 (write and read path), §15; `docs/api.md` §1, §6; `docs/node.md` §2, §4, §7; `docs/sim.md`. Scope of 7b: **any node accepts any request and forwards it to the shard owner.** Replica I/O between nodes (remote replicas, placement across nodes) is 7c; handover and lease loss are 7d. Nothing in 7b changes lease, epoch, seal, dedup, version-ordering or GC logic; it adds a routing step in front of the handlers that already exist.
 
 ## 1. Invariants touched
 
@@ -19,9 +19,11 @@ Ownership is the lease, not a hash. For a request on (bucket, shard), the receiv
 
 1. **Lease holder.** `ShardOwner(bucket, shard)` returns a live, unexpired lease: target = that node (self or remote).
 2. **No lease, shard has volumes: the node that wrote them.** Until 7c (remote replicas) a node can only read volumes on its own disks, so a shard with volumes can only be served by the node whose disks hold them, which is the node part of the newest volume's ID. Target = that node if it is live (`LiveNodes`); otherwise `503` + `Retry-After` (its data is unreachable until it returns). 7c lifts this rule.
-3. **No lease, no volumes: the receiver.** It acquires the lease on its first write, as today. If two nodes race, one gets `ErrLeaseHeld`, re-resolves with rule 1 and forwards.
+3. **No lease, no volumes: the allocation decision.** The receiver does **not** simply take the shard. It runs the owner-allocation policy (`chooseOwner`, below) and forwards to the node it picks, which may be itself. This is the one place where ownership of a new shard is decided, so placement stays under the cluster's control and is independent of how well clients spread their requests: a client that always talks to one node (or balances badly) does not make that node own everything. The chosen node acquires the lease on its first write, as today. If two receivers decide at the same moment and pick different nodes, the lease decides: the loser gets `ErrLeaseHeld`, re-resolves with rule 1 and forwards to the holder.
 
-Rendezvous hashing (design-notes §9 step 2) is **not** in 7b. It decides who *should* take over an unowned shard and belongs with handover (7d), where moving ownership is possible at all. Open question 1 asks whether you agree.
+   **`chooseOwner`** is a small injected policy (an interface, so the sim and later tiers can replace it), called only here and only for shards with no lease and no volumes. 7b default: among live nodes that are eligible (at least three placeable disks, compat level ok), **power of two choices**: sample two with a seeded/injected random source, take the one with the lower load; load = leased shards plus open volumes as last reported by heartbeat (`Disks()` / `LiveNodes()`; seconds-stale is fine), tie-break on a rendezvous hash of (bucket, shard, node ID) so equal loads give a deterministic answer. Inputs are the same heartbeat data placement uses (design-notes §9). Optional later: tier-aware eligibility. The choice is made once per shard; afterwards the lease and then the volumes keep the shard where it is (rule 1, rule 2), until handover (7d).
+
+Rendezvous hashing as the *only* rule (design-notes §9 step 2) is not used: ownership of a new shard is decided by `chooseOwner` (load-aware, rule 3). Choosing a new owner for a shard that already has volumes (takeover) belongs with handover (7d), where moving ownership is possible at all.
 
 The resolution is cached per shard for a short TTL (bounded by the lease TTL/3, injected clock) and dropped on any `421` or transport error. A stale cache costs one extra hop through the `421` path, never a wrong answer, because the owner re-checks (§3).
 
@@ -30,7 +32,7 @@ The resolution is cached per shard for a short TTL (bounded by the lease TTL/3, 
 Forwarded requests are the client's request, relayed:
 
 - `Transport.Forward(ctx, to NodeID, req *Request) (*Response, error)` where `Request` carries method, path, the headers the API defines (conditions, `Content-Type`, `Content-Digest`, `Repr-Digest`-relevant ones), and the body; `Response` carries status, headers and a streaming body. In other words an `http.RoundTripper` shape, so the HTTP implementation is a thin wrapper and the in-memory one calls the target's handler directly.
-- A forwarded request carries `X-Storage4-Forwarded: <sender node id>` and the **cluster bearer token** (same token as clients, api.md §4). A client-supplied `X-Storage4-Forwarded` is stripped on entry.
+- A forwarded request carries `X-Storage4-Forwarded: <sender node id>` and the **internal token** (not the client token), and is accepted only on the internal listener (§4). Any client-supplied `X-Storage4-Forwarded` on the public listener is ignored and stripped.
 - **One hop at most.** A node that receives a forwarded request never forwards it again. If it is not the owner it answers `421 Misdirected Request` with no body detail. The forwarder then re-resolves once (cache dropped); a second miss is `503` + `Retry-After`. No loops are possible by construction.
 - The owner executes its normal handler. All status codes, ETag, `Repr-Digest` and `Content-Digest` rules are the owner's; the forwarder relays status, headers and body untouched except for removing hop-by-hop headers.
 - **PUT body.** The receiving node buffers the body under its memory budget as today (design-notes §9: the body crosses the network twice), computes the SHA-256 to validate `Content-Digest` (`400` there, before any hop), and sends the buffered bytes. The owner buffers again under *its* budget and recomputes the hash; hashing is cheap, and not trusting a hash from the wire keeps the owner's check independent. If the owner is out of budget it answers `503` and the receiver relays it.
@@ -48,13 +50,15 @@ type Deps struct {
 }
 type Config struct {
     ...
-    Addr string // advertised in heartbeats (NodeBeat.Addr); how peers reach this node
+    Addr          string // advertised internal address (NodeBeat.Addr): how peers reach this node
+    InternalAddr  string // internal listener; "" with a nil Transport = single-node mode
+    InternalToken string // peer authentication, separate from the client Token
 }
 ```
 
 With a nil `Transport` the node behaves exactly as in milestone 6 (all existing tests unchanged). `Start` registers the node's internal handler with the transport (`Serve`) and `Stop` deregisters it before draining requests (joined like the other goroutines). `transport.Transport` also gets the verbs 7c needs later (replica I/O), added then; 7b defines only `Forward` and `Serve` so the interface is not guessed ahead of its use.
 
-The HTTP implementation (milestone 9) sends forwards to `http://<Addr>` with the same handler on an internal path prefix, or the same listener with the `X-Storage4-Forwarded` header. Decision: **same listener, header-marked**, one less port to run. Open question 2.
+The HTTP implementation (milestone 9) sends forwards to a **separate internal listener** (decided 2026-11-19), so internal traffic can be firewalled apart from client traffic and carries its own token. `Config` therefore has `InternalAddr` (listen) and `Addr` is the advertised internal address; `Config.InternalToken` authenticates peers (compared in constant time like the client token). Forwarded requests arrive only on that listener; the public handler never honours `X-Storage4-Forwarded`, which makes stripping it on the public side unnecessary but harmless. The in-memory transport models the same split: `Serve` registers the internal handler.
 
 ## 5. Code shape
 
@@ -87,16 +91,18 @@ New invariant checks: (10) no request is forwarded more than once (hop counter i
 - L3: the sim events above; seeds in `make check`; a failing seed becomes a named regression test.
 - Contract: nothing new (no catalogue interface change).
 
-## 8. Open questions for review
+## 8. Review answers (2026-11-19)
 
-1. **No rendezvous hashing in 7b**, ownership by lease then by "node that wrote the shard" (§2). It is the smallest rule that is correct while replicas are local-only. Rendezvous arrives with handover in 7d. Agree?
-2. Forwarding on the **same listener**, marked by a header, authenticated with the cluster token (§4), versus a separate internal port with its own token. Same listener is simpler; a separate port allows firewalling internal traffic.
-3. Receiver recomputes nothing but the owner **recomputes the SHA-256** (§3). Alternative: trust a hash sent by the peer to save CPU. I recommend recomputing.
-4. Cache TTL for the target resolution: TTL/3 (10 s). Acceptable?
+1. Ownership by lease, then by the node that wrote the shard, **then by the allocation policy** (not "the receiver"): agreed, with the requirement that the receiving node applies allocation logic when the shard has no volumes, so load balancing and placement are controlled by the cluster and not by clients (§2 rule 3). Rendezvous hashing as the only rule is dropped; it survives as the tie-break.
+2. **Separate internal port** with its own token (§4).
+3. The owner recomputes the SHA-256: yes (§3).
+4. Resolution cache of TTL/3 (10 s): yes (§2).
+
+New open items from the allocation decision: (a) the load measure (leased shards plus open volumes from heartbeats) is a first guess, to be tuned with milestone 10 numbers; (b) `chooseOwner` needs per-node leased-shard counts, which the catalogue does not expose today: either derive them from `ShardOwner` over known shards (cheap at this scale) or add a catalogue query (interface change, contract test, human gate), decided when the router is written; (c) eligibility when fewer than three nodes are live.
 
 ## 9. Order of work
 
-1. `transport` interface + `transport/mem` with link faults, unit tests.
+1. `transport` interface + `transport/mem` with link faults, unit tests; `chooseOwner` interface and the default policy with its own tests.
 2. Sim events and invariants 10–11 against the *current* node (routing disabled, so the new checks must be seen to fire in negative tests).
 3. `node/route.go` and the `Deps.Transport` wiring; sim and L1 tests green.
 4. Docs: api.md gets nothing (no contract change); node.md §2, §7 and design-notes §9 get the 7b rules.
