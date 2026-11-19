@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -68,6 +69,10 @@ type Node struct {
 	rngMu sync.Mutex
 	rng   *rand.Rand
 
+	// tokenHash is sha256("Bearer "+Config.Token), compared in constant time
+	// (see authorized). Nil when authentication is off.
+	tokenHash *[32]byte
+
 	budget *budget
 	locks  nameLocks
 	cnt    counters
@@ -111,6 +116,10 @@ func Start(ctx context.Context, cfg Config, d Deps) (*Node, error) {
 	n := &Node{cfg: cfg, d: d, byID: map[catalogue.DiskID]*localDisk{},
 		budget: newBudget(cfg.MemoryBudget), shards: map[shardKey]*shard{},
 		buckets: map[string]bucketEntry{}, openVols: map[*openVolume]struct{}{}}
+	if cfg.Token != "" {
+		h := sha256.Sum256([]byte("Bearer " + cfg.Token))
+		n.tokenHash = &h
+	}
 	var seed [32]byte
 	if _, err := io.ReadFull(d.Rand, seed[:]); err != nil {
 		return nil, fmt.Errorf("node: random source: %w", err)

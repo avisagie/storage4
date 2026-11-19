@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -47,7 +48,7 @@ func (n *Node) serve(w http.ResponseWriter, r *http.Request) {
 	n.reqMu.RUnlock()
 	defer n.inflight.Done()
 
-	if n.cfg.Token != "" && r.Header.Get("Authorization") != "Bearer "+n.cfg.Token {
+	if !n.authorized(r) {
 		plain(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -104,6 +105,17 @@ func (n *Node) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		n.handleMeta(ctx, w, bucket, name)
 	}
+}
+
+// authorized checks the bearer token. Both sides are hashed first so the
+// comparison takes the same time whatever the header holds, token length
+// included.
+func (n *Node) authorized(r *http.Request) bool {
+	if n.tokenHash == nil {
+		return true
+	}
+	got := sha256.Sum256([]byte(r.Header.Get("Authorization")))
+	return subtle.ConstantTimeCompare(got[:], n.tokenHash[:]) == 1
 }
 
 // parsePath splits /b/{bucket}[/{name...}] and /m/{bucket}/{name...}.

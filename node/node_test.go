@@ -593,6 +593,9 @@ func testRequestLimitsAndMultipart(t *testing.T) {
 	auth := []string{"Authorization", "Bearer secret"}
 	r.want(r.put("/b/c/a", []byte("x")), 401)
 	r.want(r.put("/b/c/a", []byte("x"), "Authorization", "Bearer nope"), 401)
+	r.want(r.put("/b/c/a", []byte("x"), "Authorization", "Bearer secreT"), 401)  // same length
+	r.want(r.put("/b/c/a", []byte("x"), "Authorization", "Bearer secret!"), 401) // longer
+	r.want(r.put("/b/c/a", []byte("x"), "Authorization", "secret"), 401)         // no scheme
 	r.want(r.put("/b/c/a", []byte("x"), auth...), 201)
 
 	// A declared length over the cap is refused before the body is read.

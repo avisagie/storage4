@@ -22,7 +22,7 @@ Tests: L1 (component, with `disk.Mem`/faulty FS and `catalogue/mem`) and in-proc
 type Config struct {
     NodeName     string        // operator-chosen; AssignNodeID(name) is idempotent
     ListenAddr   string        // "" = host mounts Handler()
-    Token        string        // shared bearer token (api.md §4)
+    Token        string        // shared bearer token (api.md §4); compared in constant time (both sides hashed)
     DefaultShards int          // implicit bucket creation (default 4)
     MemoryBudget int64         // bytes of buffered request bodies (default 256 MiB, must be >= 100 MiB + metadata)
     LeaseTTL     time.Duration // 30 s; renewed every TTL/3
