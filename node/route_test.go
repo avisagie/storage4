@@ -287,3 +287,59 @@ func (d *downCat) GetBucket(ctx context.Context, name string) (catalogue.Bucket,
 	}
 	return d.Catalogue.GetBucket(ctx, name)
 }
+
+// hideOwner makes ShardOwner report "no lease" while hide is set, which is
+// what a node sees when a lease is granted just after it looked.
+type hideOwner struct {
+	catalogue.Catalogue
+	hide bool
+}
+
+func (h *hideOwner) ShardOwner(ctx context.Context, b string, s int) (catalogue.Owner, bool, error) {
+	if h.hide {
+		return catalogue.Owner{}, false, nil
+	}
+	return h.Catalogue.ShardOwner(ctx, b, s)
+}
+
+type fixedOwner struct{ id catalogue.NodeID }
+
+func (f fixedOwner) Choose(string, int, []OwnerCandidate, func() uint32) (catalogue.NodeID, bool) {
+	return f.id, true
+}
+
+// Two first writes race for a new shard: the receiver chose node X, but node
+// Y took the lease before X looked. X must tell the receiver to resolve
+// again, and the receiver forwards to Y; the client sees a normal 201.
+func TestLeaseRaceOnNewShardIsRetriedByTheRouter(t *testing.T) {
+	c := newCluster(t, 3)
+	ctx := context.Background()
+	b, _, err := c.cat.CreateBucket(ctx, "bk", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := names.Shard("dir/a", uint32(b.Shards))
+	recv, chosen, winner := 0, 1, 2
+	// The winner already holds the lease (granted straight in the catalogue).
+	if _, err := c.cat.AcquireShard(ctx, "bk", int(s), c.ids[winner], 30*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// The receiver and the chosen node both fail to see it at first.
+	hr := &hideOwner{Catalogue: c.cat, hide: true}
+	hc := &hideOwner{Catalogue: c.cat, hide: true}
+	c.nodes[recv].d.Catalogue, c.nodes[chosen].d.Catalogue = hr, hc
+	c.nodes[recv].d.OwnerPolicy = fixedOwner{c.ids[chosen]}
+	// After the first forward the receiver sees the truth.
+	c.net.OnDeliver(func() { hr.hide = false })
+
+	if code, _ := c.do(recv, "PUT", "/b/bk/dir/a", []byte("raced")); code != 201 {
+		t.Fatalf("raced first write: %d, want 201 via the router's retry", code)
+	}
+	if m := c.nodes[chosen].Metrics().Snapshot().Counters["misdirected"]; m != 1 {
+		t.Fatalf("the chosen node should have answered 421 once, got %d", m)
+	}
+	hc.hide = false
+	if code, got := c.do(1, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "raced" {
+		t.Fatalf("read back %d %q", code, got)
+	}
+}

@@ -51,6 +51,15 @@ type Network struct {
 	cut       map[link]bool
 	faults    map[link][]Fault
 	delivered map[link]int
+	onDeliver func()
+}
+
+// OnDeliver registers f to run (once per delivery, before the handler) in
+// tests that need to change the world between a request and its retry.
+func (n *Network) OnDeliver(f func()) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.onDeliver = f
 }
 
 // New returns an empty network.
@@ -142,7 +151,11 @@ func (e *endpoint) Forward(ctx context.Context, to transport.NodeID, req *transp
 	for range runs {
 		e.n.mu.Lock()
 		e.n.delivered[lk]++
+		hook := e.n.onDeliver
 		e.n.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		resp, err := e.call(ctx, h, to, req)
 		if err != nil {
 			return nil, err

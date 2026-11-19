@@ -72,9 +72,19 @@ func (n *Node) internalHandler() http.Handler {
 				return
 			}
 		}
-		n.dispatch(w, r, true)
+		n.dispatch(&internalWriter{w}, r, true)
 	})
 }
+
+// internalWriter marks the response writer of a forwarded request, so that
+// fail can answer differently to a peer than to a client.
+type internalWriter struct{ http.ResponseWriter }
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (w *internalWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// peerOnly reports whether w answers a forwarding peer.
+func peerOnly(w http.ResponseWriter) bool { _, ok := w.(*internalWriter); return ok }
 
 // resolve returns the node that must serve (bucket, shard). Rules, in order
 // (docs/transport.md §2): the lease holder; the node that wrote the shard's
@@ -183,6 +193,8 @@ func (n *Node) routeObject(w http.ResponseWriter, r *http.Request, bucket, name 
 		return false
 	}
 	idx := int(si)
+	var pb pendingBody // a PUT body is read once, however many attempts follow
+	defer pb.free(n)
 	for attempt := range 2 {
 		target, err := n.resolve(ctx, b, idx, r.Method == http.MethodPut, forwarded, attempt > 0)
 		if err != nil {
@@ -197,7 +209,7 @@ func (n *Node) routeObject(w http.ResponseWriter, r *http.Request, bucket, name 
 			plain(w, http.StatusMisdirectedRequest, "misdirected")
 			return true
 		}
-		switch n.relay(w, r, target, b.Name, idx) {
+		switch n.relay(w, r, target, b.Name, idx, &pb) {
 		case relayDone:
 			return true
 		case relayMisdirected:
@@ -206,6 +218,21 @@ func (n *Node) routeObject(w http.ResponseWriter, r *http.Request, bucket, name 
 	}
 	retryLater(w, http.StatusServiceUnavailable, "unavailable")
 	return true
+}
+
+// pendingBody holds a PUT body that was read for forwarding and the memory
+// budget reserved for it, until the request ends.
+type pendingBody struct {
+	data     []byte
+	loaded   bool
+	reserved int64
+}
+
+func (p *pendingBody) free(n *Node) {
+	if p.reserved > 0 {
+		n.budget.release(p.reserved)
+		p.reserved = 0
+	}
 }
 
 type relayResult int
@@ -218,7 +245,7 @@ const (
 var hopByHop = []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade"}
 
 // relay forwards r to target and copies the answer to w.
-func (n *Node) relay(w http.ResponseWriter, r *http.Request, target catalogue.NodeID, bucket string, idx int) relayResult {
+func (n *Node) relay(w http.ResponseWriter, r *http.Request, target catalogue.NodeID, bucket string, idx int, pb *pendingBody) relayResult {
 	req := &transport.Request{Method: r.Method, Path: r.URL.EscapedPath(), Header: r.Header.Clone()}
 	for _, h := range hopByHop {
 		req.Header.Del(h)
@@ -228,7 +255,9 @@ func (n *Node) relay(w http.ResponseWriter, r *http.Request, target catalogue.No
 	if n.cfg.InternalToken != "" {
 		req.Header.Set("Authorization", "Bearer "+n.cfg.InternalToken)
 	}
-	if r.Method == http.MethodPut {
+	if r.Method == http.MethodPut && pb.loaded {
+		req.Body = pb.data // a retry after 421: the client's body is already consumed
+	} else if r.Method == http.MethodPut {
 		// Buffer the body under the memory budget, as the owner will again
 		// under its own (the body crosses the network twice, design-notes §9).
 		// The owner enforces the exact limits and validates Content-Digest.
@@ -246,13 +275,14 @@ func (n *Node) relay(w http.ResponseWriter, r *http.Request, target catalogue.No
 			n.fail(w, errBudget)
 			return relayDone
 		}
-		defer n.budget.release(reserve)
+		pb.reserved = reserve
 		body, err := readBody(r.Body, limit, reserve)
 		if err != nil {
 			n.cnt.putsRejected.Add(1)
 			n.fail(w, err)
 			return relayDone
 		}
+		pb.data, pb.loaded = body, true
 		req.Body = body
 	}
 	n.cnt.forwards.Add(1)

@@ -182,6 +182,12 @@ func retryLater(w http.ResponseWriter, code int, msg string) {
 // internal identifiers.
 func (n *Node) fail(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, catalogue.ErrLeaseHeld) && peerOnly(w):
+		// Another node took the shard's lease between the sender's choice
+		// and our attempt (two first writes raced). Tell the sender to
+		// resolve again instead of failing the client's request.
+		n.cnt.misdirected.Add(1)
+		plain(w, http.StatusMisdirectedRequest, "misdirected")
 	case errors.Is(err, errBadRequest):
 		plain(w, http.StatusBadRequest, "bad request")
 	case errors.Is(err, errTooLarge):

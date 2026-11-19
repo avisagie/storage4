@@ -72,3 +72,4 @@ Carried forward (open):
 - 7b step 1 done 2026-11-19 (`transport/` interface, `transport/mem` with drop-request, drop-response, duplicate and directed partitions; `node.OwnerPolicy` with the `PowerOfTwo` default). Next: step 2, sim events and invariants 10-11 with negative tests, then `node/route.go`.
 - 7b step 3 done 2026-11-19 (`node/route.go`, forwarding with allocation policy, internal token; L1 tests over `transport/mem`). 
 - 7b done 2026-11-19 pending your review: simulator integration (random entry nodes, network faults, invariants 10-11, negative tests); 1500+ seeds clean after fixing two router bugs the sim found. Next: 7c (remote replicas, all-replica fsync across nodes, placement; gated: seal/epoch), design note first.
+- 7b follow-up 2026-11-19: `ErrLeaseHeld` on a forwarded request answers 421 so the router retries within the request; fixed a retried-PUT-sends-empty-body bug found by the new test. Sim race steps (overlapping first writes) still open.
