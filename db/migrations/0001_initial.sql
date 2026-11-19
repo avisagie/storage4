@@ -25,6 +25,7 @@ CREATE TABLE node_beats (
   addr           text   NOT NULL,
   binary_version text   NOT NULL CHECK (length(binary_version) BETWEEN 1 AND 128), -- informational: major.minor.build+hash
   compat         int    NOT NULL,
+  owned_volumes  int    NOT NULL DEFAULT 0 CHECK (owned_volumes >= 0), -- open volumes this node writes (owner-allocation load)
   seen_ms        bigint NOT NULL
 );
 

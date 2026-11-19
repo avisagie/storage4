@@ -32,6 +32,7 @@ node_beats|binary_version|text|NO
 node_beats|compat|int|NO
 node_beats|instance|text|NO
 node_beats|node_id|int|NO
+node_beats|owned_volumes|int|NO
 node_beats|seen_ms|bigint|NO
 nodes|created_ms|bigint|NO
 nodes|name|text|NO

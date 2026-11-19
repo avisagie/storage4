@@ -87,7 +87,7 @@ func (c *Catalogue) SetDiskState(ctx context.Context, id catalogue.DiskID, s cat
 }
 
 func (c *Catalogue) Heartbeat(ctx context.Context, n catalogue.NodeBeat, disks []catalogue.DiskBeat) (catalogue.Meta, error) {
-	if len(n.Version) < 1 || len(n.Version) > 128 {
+	if len(n.Version) < 1 || len(n.Version) > 128 || n.OwnedVolumes < 0 {
 		return catalogue.Meta{}, catalogue.ErrInvalidArgument
 	}
 	var meta catalogue.Meta
@@ -120,10 +120,11 @@ func (c *Catalogue) Heartbeat(ctx context.Context, n catalogue.NodeBeat, disks [
 				return err
 			}
 		}
-		if _, err := c.exec(ctx, tx, `INSERT INTO node_beats (node_id, instance, addr, binary_version, compat, seen_ms) VALUES (?, ?, ?, ?, ?, ?)
+		if _, err := c.exec(ctx, tx, `INSERT INTO node_beats (node_id, instance, addr, binary_version, compat, owned_volumes, seen_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (node_id) DO UPDATE SET instance = excluded.instance, addr = excluded.addr,
-			binary_version = excluded.binary_version, compat = excluded.compat, seen_ms = excluded.seen_ms`,
-			int(n.ID), inst, n.Addr, n.Version, n.Compat, now); err != nil {
+			binary_version = excluded.binary_version, compat = excluded.compat, owned_volumes = excluded.owned_volumes,
+			seen_ms = excluded.seen_ms`,
+			int(n.ID), inst, n.Addr, n.Version, n.Compat, n.OwnedVolumes, now); err != nil {
 			return err
 		}
 		for _, b := range disks {
@@ -162,7 +163,7 @@ func (c *Catalogue) Goodbye(ctx context.Context, node catalogue.NodeID, instance
 func (c *Catalogue) LiveNodes(ctx context.Context) ([]catalogue.NodeInfo, error) {
 	var out []catalogue.NodeInfo
 	err := c.tx(ctx, true, func(tx *sql.Tx) error {
-		rows, err := c.query(ctx, tx, `SELECT n.node_id, n.name, b.addr, b.binary_version, b.compat, b.seen_ms
+		rows, err := c.query(ctx, tx, `SELECT n.node_id, n.name, b.addr, b.binary_version, b.compat, b.owned_volumes, b.seen_ms
 			FROM nodes n JOIN node_beats b ON b.node_id = n.node_id WHERE b.seen_ms > ? ORDER BY n.node_id`,
 			c.now()-c.nodeTTL.Milliseconds())
 		if err != nil {
@@ -173,7 +174,7 @@ func (c *Catalogue) LiveNodes(ctx context.Context) ([]catalogue.NodeInfo, error)
 			var ni catalogue.NodeInfo
 			var id int
 			var seen int64
-			if err := rows.Scan(&id, &ni.Name, &ni.Addr, &ni.Version, &ni.Compat, &seen); err != nil {
+			if err := rows.Scan(&id, &ni.Name, &ni.Addr, &ni.Version, &ni.Compat, &ni.OwnedVolumes, &seen); err != nil {
 				return err
 			}
 			ni.ID, ni.LastSeen = catalogue.NodeID(id), tm(seen)

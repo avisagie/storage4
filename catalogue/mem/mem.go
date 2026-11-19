@@ -694,7 +694,7 @@ func (c *Catalogue) Heartbeat(ctx context.Context, n catalogue.NodeBeat, disks [
 	if err := ctx.Err(); err != nil {
 		return catalogue.Meta{}, err
 	}
-	if len(n.Version) < 1 || len(n.Version) > 128 {
+	if len(n.Version) < 1 || len(n.Version) > 128 || n.OwnedVolumes < 0 {
 		return catalogue.Meta{}, catalogue.ErrInvalidArgument
 	}
 	c.mu.Lock()
@@ -747,7 +747,7 @@ func (c *Catalogue) LiveNodes(ctx context.Context) ([]catalogue.NodeInfo, error)
 	for _, n := range c.nodes {
 		if n.beatSeen != 0 && now-n.beatSeen < c.nodeTTL.Milliseconds() {
 			out = append(out, catalogue.NodeInfo{ID: n.id, Name: n.name, Addr: n.beat.Addr,
-				Version: n.beat.Version, Compat: n.beat.Compat, LastSeen: tm(n.beatSeen)})
+				Version: n.beat.Version, Compat: n.beat.Compat, OwnedVolumes: n.beat.OwnedVolumes, LastSeen: tm(n.beatSeen)})
 		}
 	}
 	slices.SortFunc(out, func(a, b catalogue.NodeInfo) int { return cmp.Compare(a.ID, b.ID) })

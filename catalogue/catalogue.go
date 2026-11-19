@@ -302,6 +302,9 @@ type NodeBeat struct {
 	Addr     string
 	Version  string
 	Compat   int // the binary's compat level
+	// OwnedVolumes is the number of open volumes this node writes as shard
+	// owner. Input to owner allocation (node.OwnerPolicy); >= 0.
+	OwnedVolumes int
 }
 
 // DiskBeat is what a node reports about one of its disks.
@@ -314,12 +317,14 @@ type DiskBeat struct {
 
 // NodeInfo is a live node as seen by others.
 type NodeInfo struct {
-	ID       NodeID
-	Name     string
-	Addr     string
-	Version  string
-	Compat   int
-	LastSeen time.Time
+	ID      NodeID
+	Name    string
+	Addr    string
+	Version string
+	Compat  int
+	// OwnedVolumes as of the node's last heartbeat.
+	OwnedVolumes int
+	LastSeen     time.Time
 }
 
 // Disk is a disk's catalogue record: placement input.

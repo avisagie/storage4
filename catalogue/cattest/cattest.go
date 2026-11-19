@@ -590,9 +590,14 @@ func testHeartbeat(t *testing.T, f Factory) {
 	inst1, inst2 := [16]byte{1}, [16]byte{2}
 	beat := func(node catalogue.NodeID, inst [16]byte, disks ...catalogue.DiskBeat) (catalogue.Meta, error) {
 		return e.c.Heartbeat(e.ctx, catalogue.NodeBeat{ID: node, Instance: inst, Addr: fmt.Sprintf("10.0.0.%d:8080", node),
-			Version: "1.0", Compat: 3}, disks)
+			Version: "1.0", Compat: 3, OwnedVolumes: 7 * int(node)}, disks)
 	}
 	_, err := beat(9, inst1)
+	e.is(err, catalogue.ErrNodeNotFound)
+	// Owned volumes cannot be negative (the schema has a CHECK).
+	_, err = e.c.Heartbeat(e.ctx, catalogue.NodeBeat{ID: 1, Instance: inst1, Version: "1.0", Compat: 3, OwnedVolumes: -1}, nil)
+	e.is(err, catalogue.ErrInvalidArgument)
+	_, err = beat(9, inst1)
 	e.is(err, catalogue.ErrNodeNotFound)
 	m, err := beat(1, inst1, catalogue.DiskBeat{ID: disk(11), CapacityBytes: 1000, UsedBytes: 100, OpenVolumes: 2})
 	e.must(err)
@@ -625,7 +630,7 @@ func testHeartbeat(t *testing.T, f Factory) {
 	live, err := e.c.LiveNodes(e.ctx)
 	e.must(err)
 	if len(live) != 2 || live[0].ID != 1 || live[0].Name != "n1" || live[0].Addr != "10.0.0.1:8080" ||
-		live[0].Version != "1.0" || live[0].Compat != 3 || !live[0].LastSeen.Equal(e.clk.Now()) || live[1].ID != 2 {
+		live[0].Version != "1.0" || live[0].Compat != 3 || live[0].OwnedVolumes != 7 || live[1].OwnedVolumes != 14 || !live[0].LastSeen.Equal(e.clk.Now()) || live[1].ID != 2 {
 		t.Fatalf("%+v", live)
 	}
 	// Node 1 goes quiet: not live after NodeTTL, and a new instance may take the ID.

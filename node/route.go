@@ -137,18 +137,19 @@ func (n *Node) resolve(ctx context.Context, b catalogue.Bucket, idx int, write, 
 	if err != nil {
 		return 0, err
 	}
-	load := map[catalogue.NodeID]int{}
 	usable := map[catalogue.NodeID]int{}
 	for _, d := range disks {
-		load[d.Node] += d.OpenVolumes
 		if d.State == catalogue.DiskActive {
 			usable[d.Node]++
 		}
 	}
+	// Load is the number of open volumes the node writes as owner, from its
+	// last heartbeat (not the volumes its disks host: replica hosting is a
+	// different resource, docs/transport.md §8).
 	var cands []OwnerCandidate
 	for _, ni := range live {
 		if usable[ni.ID] >= ReplicaCount {
-			cands = append(cands, OwnerCandidate{Node: ni.ID, Load: load[ni.ID]})
+			cands = append(cands, OwnerCandidate{Node: ni.ID, Load: ni.OwnedVolumes})
 		}
 	}
 	policy := n.d.OwnerPolicy

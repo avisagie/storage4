@@ -94,7 +94,7 @@ catalogue_meta(singleton int PK CHECK (singleton = 1), cluster_id text, cluster_
                schema_version int, min_compat int, incarnation bigint, created_ms bigint)
 nodes(node_id int PK CHECK (node_id BETWEEN 1 AND 65535), name text UNIQUE, created_ms bigint)
 node_beats(node_id int PK REFERENCES nodes, instance text, addr text, binary_version text,
-           compat int, seen_ms bigint)
+           compat int, owned_volumes int, seen_ms bigint)
 disks(disk_id text PK, node_id int REFERENCES nodes, state text CHECK (state IN ('active','readonly','gone')),
       capacity_bytes bigint, used_bytes bigint, open_volumes int, seen_ms bigint, created_ms bigint)
 buckets(name text PK, shards int CHECK (shards BETWEEN 1 AND 1024),

@@ -549,7 +549,7 @@ func (n *Node) heartbeat(ctx context.Context) error {
 	}
 	m, err := n.d.Catalogue.Heartbeat(ctx, catalogue.NodeBeat{
 		ID: n.nodeID, Instance: n.instance, Addr: n.advertisedAddr(),
-		Version: n.cfg.Version, Compat: compatLevel}, beats)
+		Version: n.cfg.Version, Compat: compatLevel, OwnedVolumes: len(n.openVolumes())}, beats)
 	if err != nil {
 		if errors.Is(err, catalogue.ErrUnavailable) {
 			n.d.Alarms.Raise(AlarmCatalogueUnavailable, Critical, "catalogue unreachable")
