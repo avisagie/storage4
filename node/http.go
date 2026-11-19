@@ -22,6 +22,7 @@ import (
 	"storage4/disk"
 	"storage4/format"
 	"storage4/names"
+	"storage4/transport"
 )
 
 // maxRequestBytes bounds one buffered request (file, metadata, multipart
@@ -39,21 +40,37 @@ var (
 // or Config.ListenAddr makes the node serve it.
 func (n *Node) Handler() http.Handler { return http.HandlerFunc(n.serve) }
 
-func (n *Node) serve(w http.ResponseWriter, r *http.Request) {
+// enter registers an in-flight request; false means the node is stopping and
+// the answer has been written. Callers defer n.inflight.Done() on true.
+func (n *Node) enter(w http.ResponseWriter) bool {
 	n.reqMu.RLock()
+	defer n.reqMu.RUnlock()
 	if n.stopping {
-		n.reqMu.RUnlock()
 		retryLater(w, http.StatusServiceUnavailable, "shutting down")
-		return
+		return false
 	}
 	n.inflight.Add(1)
-	n.reqMu.RUnlock()
+	return true
+}
+
+func (n *Node) serve(w http.ResponseWriter, r *http.Request) {
+	if !n.enter(w) {
+		return
+	}
 	defer n.inflight.Done()
 
 	if !n.authorized(r) {
 		plain(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	// Only the internal listener honours the forwarding marker.
+	r.Header.Del(transport.ForwardedHeader)
+	n.dispatch(w, r, false)
+}
+
+// dispatch handles a validated-by-auth request. forwarded is true only for
+// requests that arrived through the internal transport handler.
+func (n *Node) dispatch(w http.ResponseWriter, r *http.Request, forwarded bool) {
 	if r.URL.RawQuery != "" {
 		plain(w, http.StatusBadRequest, "query strings are not accepted")
 		return
@@ -87,9 +104,13 @@ func (n *Node) serve(w http.ResponseWriter, r *http.Request) {
 	case kind == 'b':
 		switch r.Method {
 		case http.MethodPut:
-			n.handlePut(ctx, w, r, bucket, name)
+			if !n.routeObject(w, r, bucket, name, forwarded) {
+				n.handlePut(ctx, w, r, bucket, name)
+			}
 		case http.MethodGet, http.MethodHead:
-			n.handleGet(ctx, w, r, bucket, name)
+			if !n.routeObject(w, r, bucket, name, forwarded) {
+				n.handleGet(ctx, w, r, bucket, name)
+			}
 		case http.MethodDelete:
 			// Name erasure arrives with milestone 8.
 			plain(w, http.StatusNotImplemented, "erasure is not implemented yet")
@@ -105,7 +126,9 @@ func (n *Node) serve(w http.ResponseWriter, r *http.Request) {
 			plain(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		n.handleMeta(ctx, w, bucket, name)
+		if !n.routeObject(w, r, bucket, name, forwarded) {
+			n.handleMeta(ctx, w, bucket, name)
+		}
 	}
 }
 
@@ -180,7 +203,7 @@ func (n *Node) fail(w http.ResponseWriter, err error) {
 		errors.Is(err, catalogue.ErrLeaseLost), errors.Is(err, errNoReplicaSet),
 		errors.Is(err, errLeaseUnavailable), errors.Is(err, errTooManyOpen),
 		errors.Is(err, errRetriesExhausted), errors.Is(err, errLookupUncertain), errors.Is(err, errNoReplicaSealed),
-		errors.Is(err, errCounterUnavailable), errors.Is(err, errReplicaCreate), errors.Is(err, context.Canceled):
+		errors.Is(err, errCounterUnavailable), errors.Is(err, errReplicaCreate), errors.Is(err, errOwnerUnreachable), errors.Is(err, context.Canceled):
 		retryLater(w, http.StatusServiceUnavailable, "unavailable")
 	case isDiskError(err):
 		// A disk that is full or failing (for example while rebuilding an

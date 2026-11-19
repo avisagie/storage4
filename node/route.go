@@ -1,0 +1,281 @@
+package node
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+
+	"storage4/catalogue"
+	"storage4/names"
+	"storage4/transport"
+)
+
+// Forwarding (docs/transport.md). A node that receives an object request for
+// a shard owned elsewhere relays it to the owner, one hop at most. Nothing
+// here appends or looks anything up: the owner's handler does that.
+
+// errOwnerUnreachable: the node that must serve the shard is not live.
+var errOwnerUnreachable = errors.New("node: shard owner unreachable")
+
+type routeEntry struct {
+	target catalogue.NodeID
+	until  time.Time
+}
+
+type routeCache struct {
+	mu sync.Mutex
+	m  map[shardKey]routeEntry
+}
+
+func (c *routeCache) get(k shardKey, now time.Time) (catalogue.NodeID, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.m[k]
+	if !ok || !now.Before(e.until) {
+		return 0, false
+	}
+	return e.target, true
+}
+
+func (c *routeCache) put(k shardKey, t catalogue.NodeID, until time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m == nil {
+		c.m = map[shardKey]routeEntry{}
+	}
+	c.m[k] = routeEntry{t, until}
+}
+
+func (c *routeCache) drop(k shardKey) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.m, k)
+}
+
+// internalHandler is what the transport delivers forwarded requests to.
+func (n *Node) internalHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !n.enter(w) {
+			return
+		}
+		defer n.inflight.Done()
+		if n.cfg.InternalToken != "" {
+			want := sha256.Sum256([]byte("Bearer " + n.cfg.InternalToken))
+			got := sha256.Sum256([]byte(r.Header.Get("Authorization")))
+			if subtle.ConstantTimeCompare(want[:], got[:]) != 1 {
+				plain(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+		}
+		n.dispatch(w, r, true)
+	})
+}
+
+// resolve returns the node that must serve (bucket, shard). Rules, in order
+// (docs/transport.md §2): the lease holder; the node that wrote the shard's
+// volumes; for a shard with neither, the allocation policy's choice. On the
+// owner side (forwarded) the last rule is "me": the sender already chose.
+func (n *Node) resolve(ctx context.Context, b catalogue.Bucket, idx int, forwarded, fresh bool) (catalogue.NodeID, error) {
+	key := shardKey{b.Name, idx}
+	now := n.d.Clock.Now()
+	if !forwarded && !fresh {
+		if t, ok := n.routes.get(key, now); ok {
+			return t, nil
+		}
+	}
+	cat := n.d.Catalogue
+	remember := func(t catalogue.NodeID) (catalogue.NodeID, error) {
+		n.routes.put(key, t, now.Add(n.cfg.LeaseTTL/3))
+		return t, nil
+	}
+	o, held, err := cat.ShardOwner(ctx, b.Name, idx)
+	if err != nil {
+		return 0, err
+	}
+	if held {
+		return remember(o.Node)
+	}
+	vols, err := cat.ListShardVolumes(ctx, b.Name, idx)
+	if err != nil {
+		return 0, err
+	}
+	live, err := cat.LiveNodes(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if len(vols) > 0 {
+		t := catalogue.NodeID(uint64(vols[0].ID) >> 48) // newest volume first; the node part of its ID
+		if t != n.nodeID && !isLive(live, t) {
+			return 0, errOwnerUnreachable
+		}
+		return remember(t)
+	}
+	if forwarded {
+		return n.nodeID, nil
+	}
+	disks, err := cat.Disks(ctx)
+	if err != nil {
+		return 0, err
+	}
+	load := map[catalogue.NodeID]int{}
+	usable := map[catalogue.NodeID]int{}
+	for _, d := range disks {
+		load[d.Node] += d.OpenVolumes
+		if d.State == catalogue.DiskActive {
+			usable[d.Node]++
+		}
+	}
+	var cands []OwnerCandidate
+	for _, ni := range live {
+		if usable[ni.ID] >= ReplicaCount {
+			cands = append(cands, OwnerCandidate{Node: ni.ID, Load: load[ni.ID]})
+		}
+	}
+	policy := n.d.OwnerPolicy
+	if policy == nil {
+		policy = PowerOfTwo{}
+	}
+	t, ok := policy.Choose(b.Name, idx, cands, n.randUint32)
+	if !ok {
+		t = n.nodeID // nobody eligible: our own handler reports the shortage
+	}
+	return remember(t)
+}
+
+func isLive(live []catalogue.NodeInfo, id catalogue.NodeID) bool {
+	for _, ni := range live {
+		if ni.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// routeObject sends an object request to its owner if that is another node.
+// It reports whether it answered the request; false means "serve it here".
+func (n *Node) routeObject(w http.ResponseWriter, r *http.Request, bucket, name string, forwarded bool) bool {
+	if n.d.Transport == nil {
+		return false
+	}
+	ctx := r.Context()
+	b, err := n.bucket(ctx, bucket, r.Method == http.MethodPut)
+	if err != nil || b.State == catalogue.BucketDeleted {
+		return false // the local handler reports the bucket's state
+	}
+	si, err := names.Shard(name, uint32(b.Shards))
+	if err != nil {
+		return false
+	}
+	idx := int(si)
+	for attempt := range 2 {
+		target, err := n.resolve(ctx, b, idx, forwarded, attempt > 0)
+		if err != nil {
+			n.fail(w, err)
+			return true
+		}
+		if target == n.nodeID {
+			return false
+		}
+		if forwarded {
+			n.cnt.misdirected.Add(1)
+			plain(w, http.StatusMisdirectedRequest, "misdirected")
+			return true
+		}
+		switch n.relay(w, r, target, b.Name, idx) {
+		case relayDone:
+			return true
+		case relayMisdirected:
+			continue
+		}
+	}
+	retryLater(w, http.StatusServiceUnavailable, "unavailable")
+	return true
+}
+
+type relayResult int
+
+const (
+	relayDone relayResult = iota
+	relayMisdirected
+)
+
+var hopByHop = []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade"}
+
+// relay forwards r to target and copies the answer to w.
+func (n *Node) relay(w http.ResponseWriter, r *http.Request, target catalogue.NodeID, bucket string, idx int) relayResult {
+	req := &transport.Request{Method: r.Method, Path: r.URL.EscapedPath(), Header: r.Header.Clone()}
+	for _, h := range hopByHop {
+		req.Header.Del(h)
+	}
+	req.Header.Del("Authorization")
+	req.Header.Del(transport.ForwardedHeader)
+	if n.cfg.InternalToken != "" {
+		req.Header.Set("Authorization", "Bearer "+n.cfg.InternalToken)
+	}
+	if r.Method == http.MethodPut {
+		// Buffer the body under the memory budget, as the owner will again
+		// under its own (the body crosses the network twice, design-notes §9).
+		// The owner enforces the exact limits and validates Content-Digest.
+		limit := int64(maxRequestBytes)
+		reserve := limit
+		if cl := r.ContentLength; cl > limit {
+			n.cnt.putsRejected.Add(1)
+			n.fail(w, errTooLarge)
+			return relayDone
+		} else if cl >= 0 {
+			reserve = cl
+		}
+		if !n.budget.tryAcquire(reserve) {
+			n.cnt.putsRejected.Add(1)
+			n.fail(w, errBudget)
+			return relayDone
+		}
+		defer n.budget.release(reserve)
+		body, err := readBody(r.Body, limit, reserve)
+		if err != nil {
+			n.cnt.putsRejected.Add(1)
+			n.fail(w, err)
+			return relayDone
+		}
+		req.Body = body
+	}
+	n.cnt.forwards.Add(1)
+	resp, err := n.d.Transport.Forward(r.Context(), target, req)
+	if err != nil {
+		// The outcome is unknown: for a PUT the owner may have stored it.
+		// The client retries; dedup answers 200 if it landed.
+		n.cnt.forwardErrors.Add(1)
+		n.routes.drop(shardKey{bucket, idx})
+		n.d.Logger.Warn("forward failed", "to", int(target), "err", err.Error())
+		retryLater(w, http.StatusServiceUnavailable, "unavailable")
+		return relayDone
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.Status == http.StatusMisdirectedRequest {
+		n.cnt.misdirected.Add(1)
+		n.routes.drop(shardKey{bucket, idx})
+		return relayMisdirected
+	}
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	for _, h := range hopByHop {
+		w.Header().Del(h)
+	}
+	w.WriteHeader(resp.Status)
+	if r.Method != http.MethodHead {
+		if _, err := io.Copy(w, resp.Body); err != nil {
+			// The owner aborted or the link broke after we started
+			// answering: do not let the client believe the body is whole.
+			panic(http.ErrAbortHandler)
+		}
+	}
+	return relayDone
+}

@@ -30,6 +30,12 @@ type Config struct {
 	// ListenAddr, if set, makes the node serve HTTP itself; empty means the
 	// host mounts Handler().
 	ListenAddr string
+	// Addr is the internal address advertised to peers in heartbeats (how
+	// other nodes reach this one). Empty falls back to ListenAddr.
+	Addr string
+	// InternalToken authenticates forwarded requests between nodes. Empty
+	// disables the check (tests). Separate from Token.
+	InternalToken string
 	// Token is the shared bearer token. Empty disables authentication.
 	Token string
 	// DefaultShards is S for implicitly created buckets (default 4).

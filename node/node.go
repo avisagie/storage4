@@ -18,6 +18,7 @@ import (
 	"storage4/clock"
 	"storage4/disk"
 	"storage4/nameindex"
+	"storage4/transport"
 	"storage4/volume"
 )
 
@@ -42,8 +43,14 @@ type Deps struct {
 	Rand      io.Reader
 	Disks     []disk.FS // one FS per local disk; each holds its identity file
 	Catalogue catalogue.Catalogue
-	Alarms    Alarms       // optional; defaults to a no-op sink
-	Logger    *slog.Logger // optional; defaults to a discarding logger
+	// Transport carries forwarded requests to peers. Nil: single-node mode,
+	// every shard is served here.
+	Transport transport.Transport
+	// OwnerPolicy chooses the owner of a shard with no lease and no volumes.
+	// Optional; defaults to PowerOfTwo.
+	OwnerPolicy OwnerPolicy
+	Alarms      Alarms       // optional; defaults to a no-op sink
+	Logger      *slog.Logger // optional; defaults to a discarding logger
 }
 
 type bucketEntry struct {
@@ -65,6 +72,8 @@ type Node struct {
 	disks       []*localDisk
 	byID        map[catalogue.DiskID]*localDisk
 	ids         *idCounter
+	routes      routeCache
+	stopServe   func() // deregisters the internal handler from the transport
 
 	rngMu sync.Mutex
 	rng   *rand.Rand
@@ -148,6 +157,9 @@ func Start(ctx context.Context, cfg Config, d Deps) (*Node, error) {
 		n.cancel()
 		n.closeStores()
 		return nil, fmt.Errorf("node start: %w", err)
+	}
+	if d.Transport != nil {
+		n.stopServe = d.Transport.Serve(n.internalHandler())
 	}
 	n.wg.Add(1)
 	go n.maintain()
@@ -536,7 +548,7 @@ func (n *Node) heartbeat(ctx context.Context) error {
 		d.mu.Unlock()
 	}
 	m, err := n.d.Catalogue.Heartbeat(ctx, catalogue.NodeBeat{
-		ID: n.nodeID, Instance: n.instance, Addr: n.cfg.ListenAddr,
+		ID: n.nodeID, Instance: n.instance, Addr: n.advertisedAddr(),
 		Version: n.cfg.Version, Compat: compatLevel}, beats)
 	if err != nil {
 		if errors.Is(err, catalogue.ErrUnavailable) {
@@ -590,6 +602,9 @@ func (n *Node) Stop(ctx context.Context) error {
 	case <-idle:
 	case <-ctx.Done():
 		keep(ctx.Err())
+	}
+	if n.stopServe != nil {
+		n.stopServe() // peers stop sending before we drain
 	}
 	n.cancel()
 	n.wg.Wait()
@@ -720,4 +735,11 @@ func (n *Node) recoverVolume(ctx context.Context, l catalogue.Lease, v catalogue
 	}
 	n.cnt.volumesSealed.Add(1)
 	return nil
+}
+
+func (n *Node) advertisedAddr() string {
+	if n.cfg.Addr != "" {
+		return n.cfg.Addr
+	}
+	return n.cfg.ListenAddr
 }

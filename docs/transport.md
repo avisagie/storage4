@@ -35,7 +35,7 @@ Forwarded requests are the client's request, relayed:
 - A forwarded request carries `X-Storage4-Forwarded: <sender node id>` and the **internal token** (not the client token), and is accepted only on the internal listener (§4). Any client-supplied `X-Storage4-Forwarded` on the public listener is ignored and stripped.
 - **One hop at most.** A node that receives a forwarded request never forwards it again. If it is not the owner it answers `421 Misdirected Request` with no body detail. The forwarder then re-resolves once (cache dropped); a second miss is `503` + `Retry-After`. No loops are possible by construction.
 - The owner executes its normal handler. All status codes, ETag, `Repr-Digest` and `Content-Digest` rules are the owner's; the forwarder relays status, headers and body untouched except for removing hop-by-hop headers.
-- **PUT body.** The receiving node buffers the body under its memory budget as today (design-notes §9: the body crosses the network twice), computes the SHA-256 to validate `Content-Digest` (`400` there, before any hop), and sends the buffered bytes. The owner buffers again under *its* budget and recomputes the hash; hashing is cheap, and not trusting a hash from the wire keeps the owner's check independent. If the owner is out of budget it answers `503` and the receiver relays it.
+- **PUT body.** The receiving node buffers the body under its memory budget as today (design-notes §9: the body crosses the network twice), relays the buffered bytes and headers untouched (as built: the receiver does not hash; the owner validates `Content-Digest` and answers `400`, which the receiver relays). The owner buffers again under *its* budget and computes the hash; hashing is cheap, and not trusting a hash from the wire keeps the owner's check independent. If the owner is out of budget it answers `503` and the receiver relays it.
 - **GET/HEAD.** The owner streams; the receiver streams the body back without buffering. The owner's abort-on-CRC-failure (docs/node.md, GET) must survive the extra hop: if the upstream body ends early or errors, the receiver aborts the client response (`http.ErrAbortHandler`) instead of closing it cleanly. A test covers it.
 - **Failure mid-PUT.** If the forward fails after the body was sent (connection error, timeout, owner crash) the outcome is unknown. The receiver answers `503` + `Retry-After`; the client retries and dedup answers `200` if the write landed (design-notes §9 retries). The receiver never retries a PUT on its own after the body went out. It may retry before (connect failure, `421`).
 - **Bucket operations** (`PUT|DELETE /b/{bucket}`) are catalogue-only and are not forwarded.
@@ -100,7 +100,17 @@ New invariant checks: (10) no request is forwarded more than once (hop counter i
 
 New open items from the allocation decision: (a) the load measure (leased shards plus open volumes from heartbeats) is a first guess, to be tuned with milestone 10 numbers; (b) `chooseOwner` needs per-node leased-shard counts, which the catalogue does not expose today: either derive them from `ShardOwner` over known shards (cheap at this scale) or add a catalogue query (interface change, contract test, human gate), decided when the router is written; (c) eligibility when fewer than three nodes are live.
 
-## 9. Order of work
+## 9. As built (2026-11-19)
+
+- `node/route.go`: `resolve` (rules 1-3 with the cache), `routeObject` (called from `dispatch` for `PUT|GET|HEAD /b/{bucket}/{name}` and `GET /m/...`), `relay`, `internalHandler` (internal token, in-flight accounting, then the same `dispatch` with `forwarded=true`). `serve` strips `X-Storage4-Forwarded` and then calls `dispatch(forwarded=false)`.
+- `Deps.Transport`, `Deps.OwnerPolicy`, `Config.Addr`, `Config.InternalToken`; the internal handler is registered with `Transport.Serve` in `Start` and deregistered in `Stop`. `Config.InternalAddr` and the HTTP transport arrive with milestone 9.
+- Bucket lookup for routing creates the bucket on PUT (as `handlePut` does), so even the first write to a new bucket goes through the allocation decision.
+- Load for `chooseOwner` is the sum of `OpenVolumes` over the node's disks from `Disks()` (leased-shard counts are not exposed by the catalogue; open item (b) stays open). Eligible: live and at least `ReplicaCount` active disks.
+- Metrics: `forwards`, `forward_errors`, `misdirected`.
+- Tests: `node/route_test.go` (L1 on a three-node in-process cluster over `transport/mem`): any node serves any shard, new shards spread by the policy when all requests enter one node, owner down gives 503 and recovery, lost response then retry dedups, duplicated request stores once, stale route gives one 421 retry, non-owner answers 421 and wrong internal token 401, partition gives 503 and applies nothing.
+- Not yet: the simulator integration (§6): random entry nodes, network fault events, invariants 10-11.
+
+## 10. Order of work
 
 1. `transport` interface + `transport/mem` with link faults, unit tests; `chooseOwner` interface and the default policy with its own tests.
 2. Sim events and invariants 10–11 against the *current* node (routing disabled, so the new checks must be seen to fire in negative tests).

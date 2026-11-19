@@ -1,0 +1,255 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"storage4/catalogue"
+	"storage4/catalogue/mem"
+	"storage4/clock"
+	"storage4/disk"
+	"storage4/names"
+	"storage4/transport"
+	tmem "storage4/transport/mem"
+)
+
+// cluster is n nodes with three disks each, one catalogue, one in-memory
+// network.
+type cluster struct {
+	t     *testing.T
+	clk   *clock.Fake
+	cat   *mem.Catalogue
+	net   *tmem.Network
+	nodes []*Node
+	ids   []catalogue.NodeID
+	fss   [][]disk.FS
+}
+
+func newCluster(t *testing.T, n int) *cluster {
+	t.Helper()
+	c := &cluster{t: t, clk: clock.NewFake(time.Date(2026, 11, 19, 8, 0, 0, 0, time.UTC)), net: tmem.New()}
+	c.cat = mem.New(c.clk, testMeta, catalogue.Options{NodeTTL: 30 * time.Second})
+	for i := range n {
+		name := string(rune('a' + i))
+		id, err := c.cat.AssignNodeID(context.Background(), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.ids = append(c.ids, id)
+		var fss []disk.FS
+		for d := range 3 {
+			m := disk.NewMem(disk.MemOptions{})
+			if err := disk.WriteIdentity(m, disk.Identity{ClusterID: testMeta.ClusterID, NodeID: uint16(id), DiskID: [16]byte{byte(i + 1), byte(d + 1)}}); err != nil {
+				t.Fatal(err)
+			}
+			fss = append(fss, m)
+		}
+		c.fss = append(c.fss, fss)
+		c.nodes = append(c.nodes, nil)
+	}
+	for i := range n {
+		c.start(i)
+	}
+	t.Cleanup(func() {
+		for i := range c.nodes {
+			c.stop(i)
+		}
+	})
+	return c
+}
+
+func (c *cluster) start(i int) {
+	c.t.Helper()
+	cfg := Config{NodeName: string(rune('a' + i)), InternalToken: "peer", AllowSmallVolumes: true}
+	n, err := Start(context.Background(), cfg, Deps{Clock: c.clk, Rand: rand.NewChaCha8([32]byte{byte(i), 7}),
+		Disks: c.fss[i], Catalogue: c.cat, Transport: c.net.Endpoint(c.ids[i])})
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.nodes[i] = n
+}
+
+func (c *cluster) stop(i int) {
+	if c.nodes[i] == nil {
+		return
+	}
+	if err := c.nodes[i].Stop(context.Background()); err != nil {
+		c.t.Errorf("stop: %v", err)
+	}
+	c.nodes[i] = nil
+}
+
+func (c *cluster) do(i int, method, path string, body []byte) (int, []byte) {
+	c.t.Helper()
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	rec := httptest.NewRecorder()
+	c.nodes[i].Handler().ServeHTTP(rec, httptest.NewRequest(method, path, rd))
+	return rec.Code, rec.Body.Bytes()
+}
+
+// owner returns the index of the node holding the lease of the name's shard.
+func (c *cluster) owner(bucket, name string) int {
+	c.t.Helper()
+	b, err := c.cat.GetBucket(context.Background(), bucket)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	s, _ := names.Shard(name, uint32(b.Shards))
+	o, ok, err := c.cat.ShardOwner(context.Background(), bucket, int(s))
+	if err != nil || !ok {
+		c.t.Fatalf("no lease holder for %s/%s: %v", bucket, name, err)
+	}
+	for i, id := range c.ids {
+		if id == o.Node {
+			return i
+		}
+	}
+	c.t.Fatal("unknown owner")
+	return -1
+}
+
+func TestForwardingAnyNodeServesAnyShard(t *testing.T) {
+	c := newCluster(t, 3)
+	body := []byte("hello forwarding")
+	// Send everything to node 2 only: the owner must still be chosen by the
+	// allocation policy, and every node must serve the result.
+	if code, _ := c.do(2, "PUT", "/b/bk/dir/a", body); code != 201 {
+		t.Fatalf("put: %d", code)
+	}
+	for i := range 3 {
+		code, got := c.do(i, "GET", "/b/bk/dir/a", nil)
+		if code != 200 || !bytes.Equal(got, body) {
+			t.Fatalf("get via node %d: %d %q", i, code, got)
+		}
+	}
+	if code, _ := c.do(1, "PUT", "/b/bk/dir/a", body); code != 200 {
+		t.Fatalf("identical put via another node must dedup: %d", code)
+	}
+	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("v2")); code != 201 {
+		t.Fatalf("overwrite: %d", code)
+	}
+	if _, got := c.do(2, "GET", "/b/bk/dir/a", nil); string(got) != "v2" {
+		t.Fatalf("latest: %q", got)
+	}
+}
+
+// A client that sends everything to one node does not make it the owner of
+// everything: new shards are allocated by the policy.
+func TestNewShardsAreSpreadByPolicy(t *testing.T) {
+	c := newCluster(t, 3)
+	owners := map[int]int{}
+	for i := range 24 {
+		b := "bk" + string(rune('a'+i))
+		if code, _ := c.do(0, "PUT", "/b/"+b+"/dir/x", []byte("x")); code != 201 {
+			t.Fatalf("put %s: %d", b, code)
+		}
+		owners[c.owner(b, "dir/x")]++
+	}
+	for i := range 3 {
+		if owners[i] == 0 {
+			t.Fatalf("node %d never became an owner: %v", i, owners)
+		}
+	}
+}
+
+func TestOwnerDownMeansUnavailableThenRecovers(t *testing.T) {
+	c := newCluster(t, 3)
+	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("data")); code != 201 {
+		t.Fatal(code)
+	}
+	o := c.owner("bk", "dir/a")
+	other := (o + 1) % 3
+	c.stop(o) // clean stop releases the lease; the shard has volumes on o's disks
+	c.clk.Advance(31 * time.Second)
+	code, _ := c.do(other, "GET", "/b/bk/dir/a", nil)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("owner down: got %d, want 503 (its data is unreachable)", code)
+	}
+	c.start(o)
+	if code, got := c.do(other, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "data" {
+		t.Fatalf("after the owner returned: %d %q", code, got)
+	}
+}
+
+func TestLostResponseThenRetryDedups(t *testing.T) {
+	c := newCluster(t, 3)
+	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("one")); code != 201 {
+		t.Fatal(code)
+	}
+	o := c.owner("bk", "dir/a")
+	from := (o + 1) % 3
+	c.net.Inject(c.ids[from], c.ids[o], tmem.DropResponse)
+	if code, _ := c.do(from, "PUT", "/b/bk/dir/a", []byte("two")); code != 503 {
+		t.Fatalf("lost answer must be 503, got %d", code)
+	}
+	// The owner stored it; the client's retry finds it already latest.
+	if code, _ := c.do(from, "PUT", "/b/bk/dir/a", []byte("two")); code != 200 {
+		t.Fatalf("retry after a lost answer: %d, want 200 (dedup)", code)
+	}
+	c.net.Inject(c.ids[from], c.ids[o], tmem.Duplicate)
+	if code, _ := c.do(from, "PUT", "/b/bk/dir/a", []byte("three")); code != 201 {
+		t.Fatalf("duplicated request: %d", code)
+	}
+	if _, got := c.do(from, "GET", "/b/bk/dir/a", nil); string(got) != "three" {
+		t.Fatalf("latest %q", got)
+	}
+}
+
+func TestMisdirectedIsRetriedOnceAndNeverLoops(t *testing.T) {
+	c := newCluster(t, 3)
+	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("data")); code != 201 {
+		t.Fatal(code)
+	}
+	o := c.owner("bk", "dir/a")
+	recv, wrong := (o+1)%3, (o+2)%3
+	b, _ := c.cat.GetBucket(context.Background(), "bk")
+	s, _ := names.Shard("dir/a", uint32(b.Shards))
+	// The receiver believes the wrong node owns the shard.
+	c.nodes[recv].routes.put(shardKey{"bk", int(s)}, c.ids[wrong], c.clk.Now().Add(time.Hour))
+	if code, got := c.do(recv, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "data" {
+		t.Fatalf("stale route: %d %q", code, got)
+	}
+	if m := c.nodes[wrong].Metrics().Snapshot().Counters["misdirected"]; m != 1 {
+		t.Fatalf("the wrong node should have answered 421 once, counter=%d", m)
+	}
+	// A forwarded request that reaches a non-owner is answered 421, not forwarded on.
+	resp, err := c.net.Endpoint(c.ids[recv]).Forward(context.Background(), c.ids[wrong], &transport.Request{
+		Method: "GET", Path: "/b/bk/dir/a", Header: http.Header{"Authorization": {"Bearer peer"}}})
+	if err != nil || resp.Status != http.StatusMisdirectedRequest {
+		t.Fatalf("non-owner must answer 421: %v %v", resp, err)
+	}
+	resp, err = c.net.Endpoint(c.ids[recv]).Forward(context.Background(), c.ids[wrong], &transport.Request{
+		Method: "GET", Path: "/b/bk/dir/a", Header: http.Header{"Authorization": {"Bearer wrong"}}})
+	if err != nil || resp.Status != http.StatusUnauthorized {
+		t.Fatalf("wrong internal token: %v %v", resp, err)
+	}
+}
+
+func TestPartitionGives503NotWrongAnswers(t *testing.T) {
+	c := newCluster(t, 3)
+	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("data")); code != 201 {
+		t.Fatal(code)
+	}
+	o := c.owner("bk", "dir/a")
+	from := (o + 1) % 3
+	c.net.Cut(c.ids[from], c.ids[o])
+	if code, _ := c.do(from, "GET", "/b/bk/dir/a", nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("partitioned: %d", code)
+	}
+	if code, _ := c.do(from, "PUT", "/b/bk/dir/a", []byte("x")); code != http.StatusServiceUnavailable {
+		t.Fatalf("partitioned put: %d", code)
+	}
+	c.net.Heal()
+	if code, got := c.do(from, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "data" {
+		t.Fatalf("healed: %d %q (the partitioned put must not have been applied)", code, got)
+	}
+}

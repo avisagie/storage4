@@ -20,6 +20,7 @@ type counters struct {
 	gets, bytesIn, bytesOut                     atomic.Uint64
 	volumesSealed, fsyncs, fsyncNanos           atomic.Uint64
 	indexRebuilds, appendRetries, bucketDeletes atomic.Uint64
+	forwards, forwardErrors, misdirected        atomic.Uint64
 }
 
 func (c *counters) snapshot() map[string]uint64 {
@@ -36,5 +37,8 @@ func (c *counters) snapshot() map[string]uint64 {
 		"index_rebuilds":    c.indexRebuilds.Load(),
 		"append_retries":    c.appendRetries.Load(),
 		"bucket_deletes":    c.bucketDeletes.Load(),
+		"forwards":          c.forwards.Load(),
+		"forward_errors":    c.forwardErrors.Load(),
+		"misdirected":       c.misdirected.Load(),
 	}
 }
