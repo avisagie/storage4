@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -71,6 +72,10 @@ func (n *Node) internalHandler() http.Handler {
 				plain(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
+		}
+		if strings.HasPrefix(r.URL.Path, replicaPrefix) {
+			n.serveReplica(w, r)
+			return
 		}
 		n.dispatch(&internalWriter{w}, r, true)
 	})

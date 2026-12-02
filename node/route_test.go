@@ -29,6 +29,7 @@ type cluster struct {
 	nodes []*Node
 	ids   []catalogue.NodeID
 	fss   [][]disk.FS
+	flts  [][]*disk.Faulty // every disk is wrapped; injectors are nil unless a test sets one
 }
 
 func newCluster(t *testing.T, n int) *cluster {
@@ -43,14 +44,17 @@ func newCluster(t *testing.T, n int) *cluster {
 		}
 		c.ids = append(c.ids, id)
 		var fss []disk.FS
+		var flts []*disk.Faulty
 		for d := range 3 {
 			m := disk.NewMem(disk.MemOptions{})
 			if err := disk.WriteIdentity(m, disk.Identity{ClusterID: testMeta.ClusterID, NodeID: uint16(id), DiskID: [16]byte{byte(i + 1), byte(d + 1)}}); err != nil {
 				t.Fatal(err)
 			}
-			fss = append(fss, m)
+			f := disk.NewFaulty(m, func() {}, nil)
+			fss, flts = append(fss, f), append(flts, f)
 		}
 		c.fss = append(c.fss, fss)
+		c.flts = append(c.flts, flts)
 		c.nodes = append(c.nodes, nil)
 	}
 	for i := range n {

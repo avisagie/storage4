@@ -73,7 +73,9 @@ type Node struct {
 	byID        map[catalogue.DiskID]*localDisk
 	ids         *idCounter
 	routes      routeCache
-	stopServe   func() // deregisters the internal handler from the transport
+	hosted      hostRegistry // open replicas this node writes for owners (replica service)
+	suspects    suspectDisks // remote disks to avoid after a replica failure
+	stopServe   func()       // deregisters the internal handler from the transport
 
 	rngMu sync.Mutex
 	rng   *rand.Rand
@@ -606,6 +608,7 @@ func (n *Node) Stop(ctx context.Context) error {
 	if n.stopServe != nil {
 		n.stopServe() // peers stop sending before we drain
 	}
+	n.hosted.closeAll() // hosted replicas are not resumed by anyone; their owners seal
 	n.cancel()
 	n.wg.Wait()
 	n.mu.Lock()

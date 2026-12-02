@@ -1,0 +1,385 @@
+package node
+
+import (
+	"errors"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+
+	"storage4/catalogue"
+	"storage4/disk"
+	"storage4/format"
+	"storage4/nameindex"
+	"storage4/names"
+	"storage4/volume"
+)
+
+// The replica service (docs/replication.md §3): every node serves replica
+// verbs for its own disks to the owners of the volumes, on the internal
+// handler only. It never decides anything itself: no seal of its own accord,
+// no repair, no catalogue writes.
+
+const replicaPrefix = "/internal/replica/"
+
+// Request headers of the replica verbs.
+const (
+	hdrDisk      = "X-S4-Disk"
+	hdrBucket    = "X-S4-Bucket"
+	hdrVolume    = "X-S4-Volume"
+	hdrBase      = "X-S4-Base"      // append: the committed length the batch starts at
+	hdrSeed      = "X-S4-Seed"      // create: "seed1,seed2" of the check generator
+	hdrMaxSize   = "X-S4-Max-Size"  // create
+	hdrMode      = "X-S4-Mode"      // seal: "live" or "file"
+	hdrCommitted = "X-S4-Committed" // seal
+	hdrEpoch     = "X-S4-Epoch"     // seal
+	hdrCheck     = "X-S4-Check"     // seal, file mode
+)
+
+type hostKey struct {
+	disk catalogue.DiskID
+	vol  uint64
+}
+
+// hosted is an open replica this node writes on behalf of an owner. It lives
+// in memory only: after a restart the registry is empty and the owner's next
+// append is refused (a restarted replica host never resumes a volume).
+type hosted struct {
+	mu sync.Mutex
+	d  *localDisk
+	w  *volume.Writer
+}
+
+type hostRegistry struct {
+	mu sync.Mutex
+	m  map[hostKey]*hosted
+}
+
+func (h *hostRegistry) get(k hostKey) *hosted {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.m[k]
+}
+
+func (h *hostRegistry) put(k hostKey, r *hosted) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.m == nil {
+		h.m = map[hostKey]*hosted{}
+	}
+	if h.m[k] != nil {
+		return false
+	}
+	h.m[k] = r
+	return true
+}
+
+// take removes and returns the entry.
+func (h *hostRegistry) take(k hostKey) *hosted {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := h.m[k]
+	delete(h.m, k)
+	return r
+}
+
+// closeAll drops every hosted writer (Stop).
+func (h *hostRegistry) closeAll() {
+	h.mu.Lock()
+	m := h.m
+	h.m = nil
+	h.mu.Unlock()
+	for _, r := range m {
+		r.mu.Lock()
+		r.w.Close()
+		r.d.mu.Lock()
+		r.d.open--
+		r.d.mu.Unlock()
+		r.mu.Unlock()
+	}
+}
+
+// replicaError is a refusal with its status.
+type replicaError struct {
+	code int
+	msg  string
+}
+
+func (e *replicaError) Error() string { return e.msg }
+
+var (
+	errHostUnknownDisk = &replicaError{http.StatusNotFound, "disk not on this node"}
+	errHostNoReplica   = &replicaError{http.StatusConflict, "no open replica (sealed, closed or host restarted)"}
+	errHostBadRequest  = &replicaError{http.StatusBadRequest, "bad request"}
+	errHostOutOfStep   = &replicaError{http.StatusConflict, "append does not start at the replica's committed length"}
+)
+
+func (n *Node) serveReplica(w http.ResponseWriter, r *http.Request) {
+	verb := strings.TrimPrefix(r.URL.Path, replicaPrefix)
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes*4+1))
+	if err != nil {
+		replicaFail(w, err)
+		return
+	}
+	d, k, bucket, err := n.replicaTarget(r)
+	if err != nil {
+		replicaFail(w, err)
+		return
+	}
+	var out []byte
+	switch {
+	case verb == "create" && r.Method == http.MethodPost:
+		out, err = n.hostCreate(r, d, k, body)
+	case verb == "append" && r.Method == http.MethodPost:
+		out, err = n.hostAppend(r, k, body)
+	case verb == "seal" && r.Method == http.MethodPost:
+		out, err = n.hostSeal(r, d, k, bucket)
+	case verb == "close" && r.Method == http.MethodPost:
+		n.hostClose(k)
+	case verb == "lookup" && r.Method == http.MethodPost:
+		out, err = n.hostLookup(d, k, bucket, body)
+	case verb == "readhead" && r.Method == http.MethodPost:
+		out, err = n.hostReadHead(d, k, bucket, body)
+	case verb == "stat" && r.Method == http.MethodPost:
+		out, err = n.hostStat(d, k, bucket)
+	default:
+		err = &replicaError{http.StatusNotFound, "unknown replica verb"}
+	}
+	if err != nil {
+		replicaFail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out)
+}
+
+func replicaFail(w http.ResponseWriter, err error) {
+	var re *replicaError
+	switch {
+	case errors.As(err, &re):
+		plain(w, re.code, re.msg)
+	case errors.Is(err, volume.ErrFull):
+		plain(w, http.StatusInsufficientStorage, "volume full")
+	case errors.Is(err, nameindex.ErrNotFound):
+		plain(w, http.StatusNotFound, "not found")
+	case errors.Is(err, volume.ErrShortReplica):
+		plain(w, http.StatusUnprocessableEntity, "replica shorter than committed length")
+	case errors.Is(err, volume.ErrSealMismatch):
+		plain(w, http.StatusUnprocessableEntity, "sealed at another length")
+	default:
+		plain(w, http.StatusInternalServerError, "replica error")
+	}
+}
+
+// replicaTarget parses the disk, bucket and volume every verb carries.
+func (n *Node) replicaTarget(r *http.Request) (*localDisk, hostKey, string, error) {
+	id, err := catalogue.ParseDiskID(r.Header.Get(hdrDisk))
+	if err != nil {
+		return nil, hostKey{}, "", errHostBadRequest
+	}
+	d := n.byID[id]
+	if d == nil {
+		return nil, hostKey{}, "", errHostUnknownDisk
+	}
+	bucket := r.Header.Get(hdrBucket)
+	if names.ValidateBucket(bucket) != nil {
+		return nil, hostKey{}, "", errHostBadRequest
+	}
+	vol, err := strconv.ParseUint(r.Header.Get(hdrVolume), 16, 64)
+	if err != nil {
+		return nil, hostKey{}, "", errHostBadRequest
+	}
+	return d, hostKey{id, vol}, bucket, nil
+}
+
+func headerInt(r *http.Request, name string) (int64, error) {
+	v, err := strconv.ParseInt(r.Header.Get(name), 10, 64)
+	if err != nil {
+		return 0, errHostBadRequest
+	}
+	return v, nil
+}
+
+func (n *Node) hostCreate(r *http.Request, d *localDisk, k hostKey, body []byte) ([]byte, error) {
+	hdr, _, err := format.DecodeVolumeHeader(body)
+	if err != nil || hdr.VolumeID != k.vol || hdr.ClusterID != n.meta.ClusterID {
+		return nil, errHostBadRequest
+	}
+	s1, s2, ok := strings.Cut(r.Header.Get(hdrSeed), ",")
+	seed1, err1 := strconv.ParseUint(s1, 10, 64)
+	seed2, err2 := strconv.ParseUint(s2, 10, 64)
+	maxSize, err3 := headerInt(r, hdrMaxSize)
+	if !ok || err1 != nil || err2 != nil || err3 != nil {
+		return nil, errHostBadRequest
+	}
+	if !d.placeable(n.d.Clock.Now()) {
+		return nil, &replicaError{http.StatusServiceUnavailable, "disk takes no new volumes"}
+	}
+	pcg := rand.New(rand.NewPCG(seed1, seed2))
+	wr, err := volume.Create(d.fs, hdr, volume.Options{MaxSize: maxSize, Rand: pcg.Uint32})
+	if err != nil {
+		d.markSuspect(n.d.Clock.Now())
+		return nil, err
+	}
+	if !n.hosted.put(k, &hosted{d: d, w: wr}) {
+		wr.Close()
+		return nil, &replicaError{http.StatusConflict, "replica already open"}
+	}
+	d.mu.Lock()
+	d.open++
+	d.mu.Unlock()
+	return putU64(nil, uint64(wr.Committed())), nil
+}
+
+func (n *Node) hostAppend(r *http.Request, k hostKey, body []byte) ([]byte, error) {
+	base, err := headerInt(r, hdrBase)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := decodeEntries(body)
+	if err != nil {
+		return nil, errHostBadRequest
+	}
+	h := n.hosted.get(k)
+	if h == nil {
+		return nil, errHostNoReplica
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.w.Err() != nil {
+		return nil, errHostNoReplica
+	}
+	// A duplicated or replayed batch does not start at the end: refuse it,
+	// so a replica never holds a batch twice.
+	if h.w.Committed() != base {
+		return nil, errHostOutOfStep
+	}
+	locs, err := h.w.Append(entries)
+	if err != nil {
+		return nil, err
+	}
+	return encodeAppendResult(h.w.Committed(), locs), nil
+}
+
+func (n *Node) hostSeal(r *http.Request, d *localDisk, k hostKey, bucket string) ([]byte, error) {
+	committed, err1 := headerInt(r, hdrCommitted)
+	epoch, err2 := headerInt(r, hdrEpoch)
+	check, err3 := headerInt(r, hdrCheck)
+	if err1 != nil || err2 != nil || err3 != nil || epoch < 0 || epoch > 1<<32-1 || check < 0 || check > 1<<32-1 {
+		return nil, errHostBadRequest
+	}
+	var seal format.Seal
+	var idx *volume.Idx
+	var err error
+	sealed := false
+	if h := n.hosted.take(k); h != nil {
+		h.mu.Lock()
+		// Live seal: the writer is healthy and exactly at the owner's length,
+		// so it seals itself and every replica draws the same seal check.
+		if r.Header.Get(hdrMode) == "live" && h.w.Err() == nil && h.w.Committed() == committed {
+			if s, err := h.w.Seal(uint32(epoch)); err == nil {
+				if x, err := h.w.Idx(); err == nil {
+					seal, idx, sealed = s, x, true
+				}
+			}
+		}
+		h.w.Close()
+		h.mu.Unlock()
+		d.mu.Lock()
+		d.open--
+		d.mu.Unlock()
+	}
+	if !sealed {
+		chk := uint32(check)
+		seal, err = volume.SealFile(d.fs, volume.Path(bucket, k.vol), committed, uint32(epoch), func() uint32 { return chk })
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Indexes are caches built from this replica's own file (docs/replication.md
+	// §3); failing to write them is not a failed seal.
+	if idx != nil {
+		err = volume.WriteIdx(d.fs, bucket, idx)
+	} else {
+		_, _, err = volume.EnsureIdx(d.fs, bucket, k.vol)
+	}
+	if err == nil {
+		_, err = d.store.Ensure(bucket, k.vol)
+	}
+	if err != nil {
+		n.d.Alarms.Raise(AlarmIndexRebuilt, Info, "an index file could not be written at seal")
+	}
+	return encodeSeal(seal), nil
+}
+
+func (n *Node) hostClose(k hostKey) {
+	if h := n.hosted.take(k); h != nil {
+		h.mu.Lock()
+		h.w.Close()
+		h.mu.Unlock()
+		h.d.mu.Lock()
+		h.d.open--
+		h.d.mu.Unlock()
+	}
+}
+
+func (n *Node) hostLookup(d *localDisk, k hostKey, bucket string, body []byte) ([]byte, error) {
+	name := string(body)
+	if names.ValidateName(name) != nil {
+		return nil, errHostBadRequest
+	}
+	hit, err := d.store.Lookup(bucket, k.vol, name)
+	if err != nil {
+		return nil, err
+	}
+	loc := hit.Loc
+	hit.Release()
+	return appendLocator(nil, loc), nil
+}
+
+// hostReadHead returns the raw bytes of the record at the locator. The owner
+// verifies them (header, name, payload CRC) exactly as it verifies a local
+// read; the replica host does not interpret them.
+func (n *Node) hostReadHead(d *localDisk, k hostKey, bucket string, body []byte) ([]byte, error) {
+	loc, err := decodeLocator(body)
+	if err != nil || loc.Off < 0 || loc.Len == 0 || loc.Len > maxRequestBytes*2 {
+		return nil, errHostBadRequest
+	}
+	f, err := d.fs.OpenFile(volume.Path(bucket, k.vol), 0)
+	if err != nil {
+		if errors.Is(err, disk.ErrNotExist) {
+			return nil, &replicaError{http.StatusNotFound, "no such volume"}
+		}
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, loc.Len)
+	if _, err := f.ReadAt(buf, loc.Off); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+func (n *Node) hostStat(d *localDisk, k hostKey, bucket string) ([]byte, error) {
+	f, err := d.fs.OpenFile(volume.Path(bucket, k.vol), 0)
+	if err != nil {
+		if errors.Is(err, disk.ErrNotExist) {
+			return nil, &replicaError{http.StatusNotFound, "no such volume"}
+		}
+		return nil, err
+	}
+	defer f.Close()
+	res, err := volume.Scan(f, nil)
+	if err != nil {
+		return nil, err
+	}
+	st := replicaStat{Size: res.Size, End: res.End, Sealed: res.Sealed}
+	if res.Sealed && res.Seal != nil {
+		st.Seal = *res.Seal
+	}
+	return encodeStat(st), nil
+}

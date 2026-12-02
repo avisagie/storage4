@@ -140,3 +140,16 @@ New/extended checks: replicas of every volume are on distinct nodes whenever thr
 
 **Later optimisation (decided 2026-12-02: not in 7c).** Replicas could keep an in-memory name map per open replica, filled from the names that every `append` already carries. It would let a replica write `.nidx` at seal without scanning the file, and let a new owner (7d) look names up in a dead owner's open volume before it is sealed. Caveats recorded for when it is picked up: a replica's map may hold unacknowledged records (clamp to a committed length given by the caller, or an ack watermark sent with each `append`); a restarted replica host loses its maps, so the scan path stays; hosted-replica map memory has no direct cap and needs a gauge. 7c keeps the simpler design: scan on seal.
 
+## 13. As built
+
+**Step 1 (2026-12-02).** `replica` interface (`node/replica.go`) with `localReplica`; committer, sealer, open-volume reader, `DebugState` and suspect marking go through it; exclusions and `found` are keyed by disk ID. No behaviour change.
+
+**Step 2 (2026-12-02).** Replica service (`node/replicasvc.go`), client (`node/replicaclient.go`), wire encodings (`node/replicawire.go`), tests (`node/replica_test.go`). Differences from §3, for review:
+
+- `create` carries the two seeds of the record-check generator, so every replica of a volume draws the same checks (byte-identical replicas, one locator for all).
+- `append` carries the **base length** (the committed length the batch must start at). A duplicated or replayed batch does not start there and is refused, so a replica never holds a batch twice (test with a duplicating network).
+- `seal` has two modes: `live` (the host's writer is healthy and exactly at the owner's length: it seals itself, so the seal check comes from the shared generator) and `file` (`SealFile` with a check the owner gives). A host that lost its writer falls back to `file`. Either way the host then builds `.idx` and `.nidx` from its own file.
+- `close` verb added: the owner tells the host to drop its writer when it abandons or closes a volume (best effort).
+- `readhead` returns the record's **raw bytes**; the host does not interpret them. The owner verifies header, seq, check, name and (while streaming) the payload CRC with the same code as a local read, by viewing the bytes as a one-record file. §3 said the host verifies too; one verification at the owner is the one that matters and avoids doing it twice.
+- Open items: (a) a remote read holds the whole record (up to 100 MiB) in memory on the owner, outside the request memory budget; to be bounded (budget reservation or streaming) before milestone 9's HTTP transport. (b) No `ReplicaTimeout` yet: calls use a background context; the timeout comes with the committer wiring (step 4). (c) Remote disks that failed are remembered as suspect (`suspectDisks`); placement (step 3) uses it.
+
