@@ -1,6 +1,6 @@
 # Remote replicas and cross-node placement (`node/`, `transport/`), milestone 7c
 
-Status: **design, awaiting review** (2026-11-19). Human gate: seal and epoch logic, replica fencing, placement. Sources: design-notes §6, §9; `docs/node.md` §4, §6, §7 and "Seals that cannot complete"; `docs/transport.md`; `docs/volume.md`; `docs/nameindex.md`; `docs/sim.md`. Scope: **a volume's three replicas live on disks of different nodes**; the owner writes and reads them over the internal transport. Out of scope (7d): lease loss, handover, taking over a shard that has an open volume of a dead owner. Out of scope (8): repair, erasure.
+Status: **design approved 2026-12-02** (answers in section 12). Human gate: seal and epoch logic, replica fencing, placement. Sources: design-notes §6, §9; `docs/node.md` §4, §6, §7 and "Seals that cannot complete"; `docs/transport.md`; `docs/volume.md`; `docs/nameindex.md`; `docs/sim.md`. Scope: **a volume's three replicas live on disks of different nodes**; the owner writes and reads them over the internal transport. Out of scope (7d): lease loss, handover, taking over a shard that has an open volume of a dead owner. Out of scope (8): repair, erasure.
 
 ## 1. Invariants touched
 
@@ -127,3 +127,14 @@ New/extended checks: replicas of every volume are on distinct nodes whenever thr
 5. **Rule 2 relaxed only for fully sealed shards (§7).** Takeover of open volumes waits for 7d.
 6. **`ReplicaTimeout` 10 s** on the injected clock; a timed-out replica fails the volume.
 7. `PlaceCutoff` 85% default (design-notes says ~85–90%).
+
+## 12. Review answers (2026-12-02)
+
+1. Fencing by all-replica ack plus sealed replicas rejecting appends, without the lease generation on `append`: **approved**.
+2. Placement with fewer than three eligible nodes: **fallback** (3 nodes, then 2, then 1, alarm `degraded-placement`; `Config.MinReplicaNodes`, default 1).
+3. Indexes built by each replica from its own sealed file: approved. Clarified in review: a record is readable from any replica as soon as it is acknowledged, before the volume is sealed; while a volume is open the owner finds records through its in-memory name map and reads them with `readhead`. Replica indexes are only for sealed volumes.
+4. Seal at the owner's acked length: approved. Raised in review: an acknowledged tail that later disappears from one replica (disk failure, lying firmware). `seal` on that replica fails with `ErrShortReplica` and it becomes a dud while the others seal; after sealing, damage is caught by the header and payload CRCs on read, which fall back to another replica (existing exclusions), and by scrub (milestone 8). Only losing the tail on all three replicas loses acknowledged data.
+5. Rule 2 relaxed only for fully sealed shards: approved.
+6. `ReplicaTimeout` 10 s: approved.
+7. Placement cutoff 85%: approved, **configurable** (`Config.PlaceCutoff`).
+
