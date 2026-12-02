@@ -54,6 +54,13 @@ type Config struct {
 	// MaxOpenVolumes caps open volumes; the least recently written is sealed
 	// beyond it (default 64).
 	MaxOpenVolumes int
+	// MinReplicaNodes is the fewest distinct nodes a new volume's replicas
+	// may span (1..3, default 1). Placement prefers three nodes and falls back
+	// to fewer, with an alarm, down to this number (docs/replication.md §8).
+	MinReplicaNodes int
+	// PlaceCutoff stops placing new replicas on a disk filled to this ratio
+	// (0 < cutoff <= 1, default 0.85).
+	PlaceCutoff float64
 	// NidxHandles bounds cached index/volume file handles per disk (default
 	// 64); NidxIdle closes handles unused this long (default 1 min).
 	NidxHandles int
@@ -103,6 +110,18 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.VolumeIdle < 0 || c.MaxOpenVolumes < 0 || c.NidxHandles < 0 || c.NidxIdle < 0 {
 		return c, fmt.Errorf("%w: negative limit", ErrConfig)
+	}
+	if c.MinReplicaNodes == 0 {
+		c.MinReplicaNodes = 1
+	}
+	if c.MinReplicaNodes < 1 || c.MinReplicaNodes > ReplicaCount {
+		return c, fmt.Errorf("%w: MinReplicaNodes %d not in 1..%d", ErrConfig, c.MinReplicaNodes, ReplicaCount)
+	}
+	if c.PlaceCutoff == 0 {
+		c.PlaceCutoff = 0.85
+	}
+	if c.PlaceCutoff < 0 || c.PlaceCutoff > 1 {
+		return c, fmt.Errorf("%w: PlaceCutoff %v not in (0, 1]", ErrConfig, c.PlaceCutoff)
 	}
 	if c.NidxHandles == 0 {
 		c.NidxHandles = 64

@@ -290,3 +290,9 @@ func (s *suspectDisks) mark(id catalogue.DiskID, now time.Time) {
 	}
 	s.m[id] = now.Add(suspectFor)
 }
+
+func (s *suspectDisks) suspect(id catalogue.DiskID, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return now.Before(s.m[id])
+}
