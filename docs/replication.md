@@ -138,3 +138,5 @@ New/extended checks: replicas of every volume are on distinct nodes whenever thr
 6. `ReplicaTimeout` 10 s: approved.
 7. Placement cutoff 85%: approved, **configurable** (`Config.PlaceCutoff`).
 
+**Later optimisation (decided 2026-12-02: not in 7c).** Replicas could keep an in-memory name map per open replica, filled from the names that every `append` already carries. It would let a replica write `.nidx` at seal without scanning the file, and let a new owner (7d) look names up in a dead owner's open volume before it is sealed. Caveats recorded for when it is picked up: a replica's map may hold unacknowledged records (clamp to a committed length given by the caller, or an ack watermark sent with each `append`); a restarted replica host loses its maps, so the scan path stays; hosted-replica map memory has no direct cap and needs a gauge. 7c keeps the simpler design: scan on seal.
+
