@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"storage4/catalogue"
-	"storage4/disk"
 	"storage4/format"
 	"storage4/nameindex"
 	"storage4/volume"
@@ -36,8 +35,8 @@ var (
 // exclKey names one replica of one volume. A GET that found a corrupt copy
 // excludes only that copy, never the disk's other volumes.
 type exclKey struct {
-	d   *localDisk
-	vol catalogue.VolumeID
+	disk catalogue.DiskID
+	vol  catalogue.VolumeID
 }
 
 type exclusions map[exclKey]bool
@@ -147,7 +146,7 @@ func (sh *shard) abandonLocked() {
 	if sh.open != nil {
 		sh.open.close()
 		for _, r := range sh.open.reps {
-			r.w.Close()
+			r.close()
 		}
 		sh.open.released()
 		sh.n.volumeClosed(sh.open)
@@ -230,7 +229,7 @@ func (sh *shard) openNewLocked(ctx context.Context) (*openVolume, error) {
 		CreatedUnixNano: n.d.Clock.Now().UnixNano(), Epoch: vol.Epoch, Bucket: sh.bucket,
 	}
 	seed1, seed2 := n.randPair()
-	var reps []*replicaW
+	var reps []replica
 	var createErr error
 	for _, d := range disks {
 		// Every replica draws the same check sequence, so the replicas are
@@ -242,11 +241,11 @@ func (sh *shard) openNewLocked(ctx context.Context) (*openVolume, error) {
 			d.markSuspect(n.d.Clock.Now())
 			break
 		}
-		reps = append(reps, &replicaW{d: d, w: w})
+		reps = append(reps, &localReplica{d: d, w: w})
 	}
 	if createErr != nil {
 		for _, r := range reps {
-			r.w.Close()
+			r.close()
 		}
 		// The volume is registered but unusable: seal what exists and move on.
 		if err := n.recoverVolume(ctx, sh.lease, vol); err != nil {
@@ -259,9 +258,7 @@ func (sh *shard) openNewLocked(ctx context.Context) (*openVolume, error) {
 	ov := newOpenVolume(vol, reps, &n.cnt, n.d.Clock.Now)
 	ov.sh = sh
 	for _, r := range reps {
-		r.d.mu.Lock()
-		r.d.open++
-		r.d.mu.Unlock()
+		r.slot(+1)
 	}
 	n.volumeOpened(ov)
 	ov.start()
@@ -292,7 +289,7 @@ func (sh *shard) sealOpenLocked(ctx context.Context, ov *openVolume, reason stri
 	err := sh.sealVolumeLocked(ctx, ov, reason, true)
 	if err != nil {
 		for _, r := range ov.reps {
-			r.w.Close()
+			r.close()
 		}
 		sh.addPendingLocked(ov)
 	}
@@ -394,7 +391,7 @@ func (sh *shard) sealVolumeLocked(ctx context.Context, ov *openVolume, reason st
 	committed := ov.final
 	if live {
 		for _, r := range ov.reps {
-			if r.w.Err() != nil || r.w.Committed() != committed {
+			if r.failed() != nil || r.committed() != committed {
 				live = false
 			}
 		}
@@ -402,15 +399,14 @@ func (sh *shard) sealVolumeLocked(ctx context.Context, ov *openVolume, reason st
 	rnd := n.randUint32
 	if !live {
 		for _, r := range ov.reps {
-			r.w.Close()
+			r.close()
 		}
 		chk := n.randUint32()
 		rnd = func() uint32 { return chk }
 	}
 	// Step 3: seal every replica independently; collect the duds.
-	path := volume.Path(sh.bucket, ov.id)
 	var records uint32
-	var failed []*replicaW
+	var failed []replica
 	sealedAny := false
 	builder := ov.omap.Builder()
 	for _, r := range ov.reps {
@@ -418,11 +414,9 @@ func (sh *shard) sealVolumeLocked(ctx context.Context, ov *openVolume, reason st
 		var idx *volume.Idx
 		var err error
 		if live {
-			if seal, err = r.w.Seal(epoch); err == nil {
-				idx, err = r.w.Idx()
-			}
+			seal, idx, err = r.sealLive(epoch)
 		} else {
-			seal, err = volume.SealFile(r.d.fs, path, committed, epoch, rnd)
+			seal, err = r.sealFile(sh.bucket, ov.id, committed, epoch, rnd)
 		}
 		if err != nil {
 			failed = append(failed, r)
@@ -430,15 +424,7 @@ func (sh *shard) sealVolumeLocked(ctx context.Context, ov *openVolume, reason st
 		}
 		sealedAny = true
 		records = seal.RecordCount
-		if idx != nil {
-			err = volume.WriteIdx(r.d.fs, sh.bucket, idx)
-		} else {
-			_, _, err = ensureIdx(r.d.fs, sh.bucket, ov.id)
-		}
-		if err == nil {
-			err = r.d.store.Write(sh.bucket, ov.id, builder)
-		}
-		if err != nil {
+		if err := r.writeIndexes(sh.bucket, ov.id, idx, builder); err != nil {
 			// Index files are caches: rebuilt on demand. Not a failed seal.
 			n.d.Alarms.Raise(AlarmIndexRebuilt, Info, "an index file could not be written at seal")
 		}
@@ -451,7 +437,7 @@ func (sh *shard) sealVolumeLocked(ctx context.Context, ov *openVolume, reason st
 	// Step 5: mark the duds, now that a good replica exists.
 	for _, r := range failed {
 		n.d.Alarms.Raise(AlarmReplicaUnavailable, Critical, "a replica could not be sealed")
-		if err := n.d.Catalogue.SetReplicaState(ctx, ov.vol.ID, r.d.id, catalogue.ReplicaFailed); err != nil {
+		if err := n.d.Catalogue.SetReplicaState(ctx, ov.vol.ID, r.disk(), catalogue.ReplicaFailed); err != nil {
 			return fmt.Errorf("seal (%s): mark replica: %w", reason, err)
 		}
 	}
@@ -478,14 +464,10 @@ func (sh *shard) addSealedLocked(v catalogue.Volume) {
 	sort.SliceStable(sh.sealed, func(i, j int) bool { return sh.sealed[i].VolumeNumber > sh.sealed[j].VolumeNumber })
 }
 
-func ensureIdx(fsys disk.FS, bucket string, id uint64) (*volume.Idx, bool, error) {
-	return volume.EnsureIdx(fsys, bucket, id)
-}
-
 // found is the latest version of a name with its verified record head. The
 // caller must call release.
 type found struct {
-	disk        *localDisk // the replica that served the record
+	disk        catalogue.DiskID // the replica that served the record
 	vol         catalogue.VolumeID
 	head        *volume.Head
 	release     func()
@@ -600,22 +582,16 @@ func (sh *shard) readOpen(ov *openVolume, loc volume.Locator, name string, excl 
 	var lastErr error
 	sawExcluded := false
 	for _, r := range ov.reps {
-		if excl[exclKey{r.d, ov.vol.ID}] {
+		if excl[exclKey{r.disk(), ov.vol.ID}] {
 			sawExcluded = true
 			continue
 		}
-		f, err := r.d.fs.OpenFile(volume.Path(sh.bucket, ov.id), 0)
+		h, release, err := r.readHead(sh.bucket, ov.id, loc, name)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		h, err := volume.ReadHead(f, loc, name)
-		if err != nil {
-			f.Close()
-			lastErr = err
-			continue
-		}
-		return &found{disk: r.d, vol: ov.vol.ID, head: h, release: func() { f.Close() }, volumeNum: ov.vol.VolumeNumber, fromOpenVol: true}, nil
+		return &found{disk: r.disk(), vol: ov.vol.ID, head: h, release: release, volumeNum: ov.vol.VolumeNumber, fromOpenVol: true}, nil
 	}
 	if sawExcluded {
 		return nil, errNoIntactReplica
@@ -642,7 +618,7 @@ func (sh *shard) lookupSealed(v catalogue.Volume, name string, excl exclusions) 
 		if d == nil {
 			continue
 		}
-		if excl[exclKey{d, v.ID}] {
+		if excl[exclKey{d.id, v.ID}] {
 			sawExcluded = true
 			continue
 		}
@@ -653,7 +629,7 @@ func (sh *shard) lookupSealed(v catalogue.Volume, name string, excl exclusions) 
 		if err != nil {
 			continue
 		}
-		return &found{disk: d, vol: v.ID, head: hit.Head, release: hit.Release, volumeNum: v.VolumeNumber}, false, nil
+		return &found{disk: d.id, vol: v.ID, head: hit.Head, release: hit.Release, volumeNum: v.VolumeNumber}, false, nil
 	}
 	if sawExcluded {
 		return nil, false, errNoIntactReplica

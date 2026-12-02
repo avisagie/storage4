@@ -21,12 +21,6 @@ var (
 	errReplicaFailed = errors.New("node: replica append failed")
 )
 
-// replicaW is one replica of an open volume: the writer on one local disk.
-type replicaW struct {
-	d *localDisk
-	w *volume.Writer
-}
-
 type appendReq struct {
 	entry volume.Entry
 	resp  chan appendResp
@@ -42,10 +36,10 @@ type appendResp struct {
 type openVolume struct {
 	vol  catalogue.Volume
 	id   uint64
-	reps []*replicaW
+	reps []replica
 	omap *nameindex.OpenMap
-	sh   *shard       // set by the shard that opened it
-	bad  []*localDisk // disks whose replica failed an append (read after the committer stopped)
+	sh   *shard    // set by the shard that opened it
+	bad  []replica // replicas that failed an append (read after the committer stopped)
 
 	mu     sync.Mutex
 	queue  []*appendReq
@@ -61,7 +55,7 @@ type openVolume struct {
 	now       func() time.Time
 }
 
-func newOpenVolume(vol catalogue.Volume, reps []*replicaW, c *counters, now func() time.Time) *openVolume {
+func newOpenVolume(vol catalogue.Volume, reps []replica, c *counters, now func() time.Time) *openVolume {
 	ov := &openVolume{
 		vol: vol, id: uint64(vol.ID), reps: reps, omap: nameindex.NewOpenMap(),
 		wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}),
@@ -161,7 +155,7 @@ func (ov *openVolume) commit(batch []*appendReq) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res[i].locs, res[i].err = rep.w.Append(entries)
+			res[i].locs, res[i].err = rep.append(entries)
 		}()
 	}
 	wg.Wait()
@@ -192,7 +186,7 @@ func (ov *openVolume) commit(batch []*appendReq) error {
 	}
 	for i, r := range res {
 		if r.err != nil && !errors.Is(r.err, volume.ErrFull) {
-			ov.bad = append(ov.bad, ov.reps[i].d)
+			ov.bad = append(ov.bad, ov.reps[i])
 		}
 	}
 	var err error
@@ -225,7 +219,7 @@ func (ov *openVolume) commit(batch []*appendReq) error {
 func (ov *openVolume) committed() int64 {
 	min := int64(-1)
 	for _, r := range ov.reps {
-		if c := r.w.Committed(); min < 0 || c < min {
+		if c := r.committed(); min < 0 || c < min {
 			min = c
 		}
 	}
@@ -235,8 +229,6 @@ func (ov *openVolume) committed() int64 {
 // released gives back the open-volume slots the replicas held on their disks.
 func (ov *openVolume) released() {
 	for _, r := range ov.reps {
-		r.d.mu.Lock()
-		r.d.open--
-		r.d.mu.Unlock()
+		r.slot(-1)
 	}
 }

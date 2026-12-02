@@ -104,8 +104,8 @@ func (n *Node) put(ctx context.Context, b catalogue.Bucket, name string, r putRe
 		case errors.Is(err, errReplicaFailed):
 			n.d.Alarms.Raise(AlarmReplicaUnavailable, Critical, "append failed on a replica; volume sealed")
 			n.cnt.appendRetries.Add(1)
-			for _, d := range ov.bad {
-				d.markSuspect(n.d.Clock.Now())
+			for _, r := range ov.bad {
+				r.suspect(n.d.Clock.Now())
 			}
 			if err := sh.sealOpen(ctx, ov, "replica failure"); err != nil {
 				return false, err

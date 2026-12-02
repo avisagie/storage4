@@ -552,21 +552,21 @@ func (n *Node) handleGet(ctx context.Context, w http.ResponseWriter, r *http.Req
 
 // serveGetReleasing is serveGet that releases the record even when the
 // transfer aborts by panicking with http.ErrAbortHandler.
-func (n *Node) serveGetReleasing(w http.ResponseWriter, r *http.Request, f *found) (bool, *localDisk) {
+func (n *Node) serveGetReleasing(w http.ResponseWriter, r *http.Request, f *found) (bool, catalogue.DiskID) {
 	defer f.release()
 	return n.serveGet(w, r, f)
 }
 
 // serveGet sends the record. done is false if the payload failed verification
 // before anything was sent; bad is then the disk to avoid.
-func (n *Node) serveGet(w http.ResponseWriter, r *http.Request, f *found) (done bool, bad *localDisk) {
+func (n *Node) serveGet(w http.ResponseWriter, r *http.Request, f *found) (done bool, bad catalogue.DiskID) {
 	h := f.head
 	setDigestHeaders(w.Header(), h.SHA256)
 	if inm := r.Header.Get("If-None-Match"); inm != "" {
 		for _, c := range strings.Split(inm, ",") {
 			if c = strings.TrimSpace(c); c == "*" || c == etagOf(h.SHA256) {
 				w.WriteHeader(http.StatusNotModified)
-				return true, nil
+				return true, catalogue.DiskID{}
 			}
 		}
 	}
@@ -574,7 +574,7 @@ func (n *Node) serveGet(w http.ResponseWriter, r *http.Request, f *found) (done 
 	w.Header().Set("Content-Length", strconv.Itoa(h.PayloadLen))
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
-		return true, nil
+		return true, catalogue.DiskID{}
 	}
 	body := h.Payload()
 	// The payload CRC is only known after the last byte is read. Every chunk
@@ -590,7 +590,7 @@ func (n *Node) serveGet(w http.ResponseWriter, r *http.Request, f *found) (done 
 		}
 		n.d.Logger.Error("reading a payload failed before sending")
 		plain(w, http.StatusInternalServerError, "internal error")
-		return true, nil
+		return true, catalogue.DiskID{}
 	}
 	n.cnt.gets.Add(1)
 	w.WriteHeader(http.StatusOK)
@@ -600,7 +600,7 @@ func (n *Node) serveGet(w http.ResponseWriter, r *http.Request, f *found) (done 
 			panic(http.ErrAbortHandler) // cur is unsent: the body stays short
 		}
 		if _, werr := w.Write(cur[:k]); werr != nil {
-			return true, nil
+			return true, catalogue.DiskID{}
 		}
 		n.cnt.bytesOut.Add(uint64(k))
 		cur, nxt, k, err = nxt, cur, k2, err2
@@ -608,7 +608,7 @@ func (n *Node) serveGet(w http.ResponseWriter, r *http.Request, f *found) (done 
 	if _, werr := w.Write(cur[:k]); werr == nil {
 		n.cnt.bytesOut.Add(uint64(k))
 	}
-	return true, nil
+	return true, catalogue.DiskID{}
 }
 
 // readOK reports whether an io.ReadFull result is a clean read: a full

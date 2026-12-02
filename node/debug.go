@@ -28,7 +28,7 @@ func (n *Node) DebugState() DebugState {
 	for _, ov := range n.openVolumes() {
 		dv := DebugVolume{ID: ov.id, Bucket: ov.vol.Bucket, Shard: ov.vol.Shard, Number: ov.vol.VolumeNumber}
 		for _, r := range ov.reps {
-			dv.Committed = append(dv.Committed, r.w.Committed())
+			dv.Committed = append(dv.Committed, r.committed())
 		}
 		st.OpenVolumes = append(st.OpenVolumes, dv)
 	}
