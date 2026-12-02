@@ -157,7 +157,11 @@ func (w *World) checkVolume(bucket string, v catalogue.Volume, open map[uint64]d
 		m := w.diskMem[r.Disk]
 		data, err := readFile(m, volume.Path(bucket, uint64(v.ID)))
 		if err != nil {
-			if v.State == catalogue.VolumeSealed && v.RecordCount == 0 {
+			// A sealed volume with records must have every ok replica. An
+			// unsealed one may list a replica that was never created (its
+			// creation failed while the host was unreachable); recovery marks
+			// it once the host answers.
+			if v.State != catalogue.VolumeSealed || v.RecordCount == 0 {
 				continue
 			}
 			return fmt.Errorf("volume %016x: replica on %x unreadable: %w", v.ID, r.Disk[:2], err)
@@ -171,7 +175,8 @@ func (w *World) checkVolume(bucket string, v catalogue.Volume, open map[uint64]d
 		}
 		if v.State == catalogue.VolumeSealed && v.RecordCount > 0 {
 			if !res.Sealed || res.Seal == nil || int64(res.Seal.CommittedLength) != v.CommittedLength || res.Seal.RecordCount != v.RecordCount {
-				return fmt.Errorf("invariant 7: sealed volume %016x replica %x does not end in the seal the catalogue recorded (scan sealed=%v)", v.ID, f.disk[:2], res.Sealed)
+				return fmt.Errorf("invariant 7: sealed volume %016x replica %x does not end in the seal the catalogue recorded (scan sealed=%v end=%d size=%d, catalogue committed=%d records=%d epoch=%d)",
+					uint64(v.ID), f.disk[:2], res.Sealed, res.End, len(f.data), v.CommittedLength, v.RecordCount, v.Epoch)
 			}
 		}
 	}
@@ -240,7 +245,11 @@ func checkSeqs(data []byte) (volume.ScanResult, error) {
 // (it sealed them rather than resuming).
 func (w *World) checkRestarted(sn *simNode, hadOpen map[uint64]bool) error {
 	ctx := context.Background()
-	for _, st := range sn.n.DebugState().OpenVolumes {
+	ds := sn.n.DebugState()
+	// A volume whose replicas were all unreachable stays unsealed (it is never
+	// resumed); the node must know and retry it (DeferredShards).
+	deferred := ds.DeferredShards
+	for _, st := range ds.OpenVolumes {
 		if hadOpen[st.ID] {
 			return fmt.Errorf("invariant 6: %s resumed volume %016x after a restart", sn.name, st.ID)
 		}
@@ -256,8 +265,9 @@ func (w *World) checkRestarted(sn *simNode, hadOpen map[uint64]bool) error {
 				return err
 			}
 			for _, v := range vols {
-				if catalogue.NodeID(uint64(v.ID)>>48) == sn.id && v.State != catalogue.VolumeSealed {
-					return fmt.Errorf("invariant 6: after restart %s left volume %016x in state %s", sn.name, v.ID, v.State)
+				if catalogue.NodeID(uint64(v.ID)>>48) == sn.id && v.State != catalogue.VolumeSealed &&
+					!slices.Contains(deferred, fmt.Sprintf("%s/%d", v.Bucket, v.Shard)) {
+					return fmt.Errorf("invariant 6: after restart %s left volume %016x in state %s without deferring its recovery", sn.name, uint64(v.ID), v.State)
 				}
 			}
 		}

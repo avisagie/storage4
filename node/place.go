@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"slices"
@@ -137,4 +138,50 @@ func (n *Node) placementSuspect(now time.Time) func(catalogue.DiskID) bool {
 		}
 		return n.suspects.suspect(id, now)
 	}
+}
+
+// place chooses the disks of a new volume (docs/replication.md §8). Without a
+// transport only this node's disks are candidates (single-node mode).
+func (n *Node) place(ctx context.Context, vol uint64) ([]placeDisk, error) {
+	now := n.d.Clock.Now()
+	var cands []placeDisk
+	if n.d.Transport == nil {
+		for _, d := range n.disks {
+			if d.placeable(now) {
+				d.mu.Lock()
+				cands = append(cands, placeDisk{ID: d.id, Node: n.nodeID, Open: d.open})
+				d.mu.Unlock()
+			}
+		}
+	} else {
+		disks, err := n.d.Catalogue.Disks(ctx)
+		if err != nil {
+			return nil, err
+		}
+		live, err := n.d.Catalogue.LiveNodes(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cands = eligibleDisks(disks, live, n.cfg.PlaceCutoff, n.placementSuspect(now))
+		for i := range cands {
+			if d := n.byID[cands[i].ID]; d != nil { // our own disks: the live count, not the last heartbeat
+				d.mu.Lock()
+				cands[i].Open = d.open
+				d.mu.Unlock()
+			}
+		}
+	}
+	chosen, degraded, ok := placeReplicas(cands, ReplicaCount, n.cfg.MinReplicaNodes, vol, n.randUint32)
+	if !ok {
+		n.d.Alarms.Raise(AlarmReplicaUnavailable, Critical, "not enough eligible disks or nodes for a new volume")
+		return nil, errNoReplicaSet
+	}
+	if n.d.Transport != nil {
+		if degraded {
+			n.d.Alarms.Raise(AlarmDegradedPlacement, Warning, "a new volume's replicas span fewer than three nodes")
+		} else {
+			n.d.Alarms.Clear(AlarmDegradedPlacement)
+		}
+	}
+	return chosen, nil
 }

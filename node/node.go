@@ -75,7 +75,11 @@ type Node struct {
 	routes      routeCache
 	hosted      hostRegistry // open replicas this node writes for owners (replica service)
 	suspects    suspectDisks // remote disks to avoid after a replica failure
-	stopServe   func()       // deregisters the internal handler from the transport
+	deferMu     sync.Mutex
+	deferred    map[shardKey]bool // shards whose leftover volumes could not be recovered yet
+	hostsMu     sync.Mutex
+	hosts       map[catalogue.DiskID]catalogue.NodeID // disk -> node, from Disks()
+	stopServe   func()                                // deregisters the internal handler from the transport
 
 	rngMu sync.Mutex
 	rng   *rand.Rand
@@ -232,6 +236,13 @@ func (n *Node) refreshDiskStates(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	hosts := make(map[catalogue.DiskID]catalogue.NodeID, len(all))
+	for _, cd := range all {
+		hosts[cd.ID] = cd.Node
+	}
+	n.hostsMu.Lock()
+	n.hosts = hosts
+	n.hostsMu.Unlock()
 	for _, cd := range all {
 		if ld := n.byID[cd.ID]; ld != nil {
 			ld.mu.Lock()
@@ -251,15 +262,29 @@ func (n *Node) closeStores() {
 // recoverAll seals every volume a previous run left open or sealing, so a
 // restarted owner never resumes a volume (CLAUDE.md invariant).
 func (n *Node) recoverAll(ctx context.Context) error {
+	// The volumes this node owns (node part of the volume ID) that are not
+	// sealed. With replicas on other nodes' disks they need not have a
+	// replica here, so every shard of every bucket is listed. Start-time only;
+	// a catalogue query for "unsealed volumes of node X" would make this
+	// cheap (open item, docs/replication.md §13).
 	pending := map[shardKey]bool{}
-	for _, d := range n.disks {
-		vols, err := n.d.Catalogue.ListDiskVolumes(ctx, d.id)
-		if err != nil {
-			return err
+	buckets, err := n.d.Catalogue.ListBuckets(ctx)
+	if err != nil {
+		return err
+	}
+	for _, b := range buckets {
+		if b.State == catalogue.BucketDeleted {
+			continue // pull-based GC removes its volumes
 		}
-		for _, v := range vols {
-			if v.State != catalogue.VolumeSealed && v.ID.Node() == n.nodeID {
-				pending[shardKey{v.Bucket, v.Shard}] = true
+		for s := range b.Shards {
+			vols, err := n.d.Catalogue.ListShardVolumes(ctx, b.Name, s)
+			if err != nil {
+				return err
+			}
+			for _, v := range vols {
+				if v.State != catalogue.VolumeSealed && v.ID.Node() == n.nodeID {
+					pending[shardKey{v.Bucket, v.Shard}] = true
+				}
 			}
 		}
 	}
@@ -278,9 +303,6 @@ func (n *Node) recoverAll(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if b.State == catalogue.BucketDeleted {
-			continue // pull-based GC removes its volumes
-		}
 		sh := n.shardOf(b, k.shard)
 		sh.mu.Lock()
 		err = sh.acquireLocked(ctx)
@@ -288,6 +310,14 @@ func (n *Node) recoverAll(ctx context.Context) error {
 			err = sh.releaseLocked(ctx)
 		}
 		sh.mu.Unlock()
+		if errors.Is(err, errReplicasUnreachable) {
+			// Peers holding the replicas are down: do not fail the start.
+			// The volume stays unsealed (never resumed); the shard keeps
+			// routing here (rule 2) and tick retries the recovery.
+			n.d.Logger.Warn("volume recovery deferred: replicas unreachable")
+			n.deferRecovery(k)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("shard recovery: %w", err)
 		}
@@ -506,6 +536,7 @@ func (n *Node) maintain() {
 }
 
 func (n *Node) tick(ctx context.Context) {
+	n.retryDeferred(ctx)
 	now := n.d.Clock.Now()
 	n.mu.Lock()
 	shards := make([]*shard, 0, len(n.shards))
@@ -644,8 +675,12 @@ func (n *Node) Stop(ctx context.Context) error {
 
 // recoverVolume seals a volume that has no live writer here: a leftover of a
 // previous run, or a volume whose creation failed. Replicas are sealed at the
-// minimum valid length (everything beyond is unacknowledged and discarded).
-// Replicas that are missing or unusable are marked in the catalogue.
+// minimum valid length over the replicas that answer (everything beyond is
+// unacknowledged and discarded; every acknowledged record is on all replicas,
+// docs/replication.md §4). Replicas that are missing or unusable are marked in
+// the catalogue. A remote replica that cannot be reached is neither: it is
+// left alone, and if no replica answers at all the volume stays unsealed
+// (errReplicasUnreachable) rather than being recorded as empty.
 func (n *Node) recoverVolume(ctx context.Context, l catalogue.Lease, v catalogue.Volume) error {
 	epoch, err := n.d.Catalogue.BeginSeal(ctx, l, v.ID)
 	if errors.Is(err, catalogue.ErrVolumeSealed) {
@@ -655,39 +690,69 @@ func (n *Node) recoverVolume(ctx context.Context, l catalogue.Lease, v catalogue
 		return err
 	}
 	id := uint64(v.ID)
-	path := volume.Path(v.Bucket, id)
 	type rep struct {
-		d *localDisk
-		c int64
+		disk catalogue.DiskID
+		r    replica // sealer for this replica
+		c    int64   // its valid length
 	}
 	var good []rep
+	var unreachable []catalogue.DiskID
+	markReplica := func(disk catalogue.DiskID, st catalogue.ReplicaState, detail string) {
+		_ = n.d.Catalogue.SetReplicaState(ctx, v.ID, disk, st)
+		n.d.Alarms.Raise(AlarmReplicaUnavailable, Critical, detail)
+	}
 	for _, cr := range v.Replicas {
-		d := n.byID[cr.Disk]
-		if d == nil || cr.State != catalogue.ReplicaOK {
+		if cr.State != catalogue.ReplicaOK {
 			continue
 		}
-		f, err := d.fs.OpenFile(path, 0)
-		if err != nil {
-			st := catalogue.ReplicaFailed
-			if errors.Is(err, disk.ErrNotExist) {
-				st = catalogue.ReplicaLost
+		if d := n.byID[cr.Disk]; d != nil {
+			f, err := d.fs.OpenFile(volume.Path(v.Bucket, id), 0)
+			if err != nil {
+				st := catalogue.ReplicaFailed
+				if errors.Is(err, disk.ErrNotExist) {
+					st = catalogue.ReplicaLost
+				}
+				markReplica(d.id, st, "a volume replica is missing or unreadable")
+				continue
 			}
-			_ = n.d.Catalogue.SetReplicaState(ctx, v.ID, d.id, st)
-			n.d.Alarms.Raise(AlarmReplicaUnavailable, Critical, "a volume replica is missing or unreadable")
+			res, err := volume.Scan(f, nil)
+			f.Close()
+			if err != nil || res.Header.VolumeID != id {
+				markReplica(d.id, catalogue.ReplicaFailed, "a volume replica is unreadable")
+				continue
+			}
+			c := res.End
+			if res.Sealed {
+				c = int64(res.Seal.CommittedLength)
+			}
+			good = append(good, rep{d.id, &localReplica{d: d}, c})
 			continue
 		}
-		res, err := volume.Scan(f, nil)
-		f.Close()
-		if err != nil || res.Header.VolumeID != id {
-			_ = n.d.Catalogue.SetReplicaState(ctx, v.ID, d.id, catalogue.ReplicaFailed)
-			n.d.Alarms.Raise(AlarmReplicaUnavailable, Critical, "a volume replica is unreadable")
+		host, ok := n.diskHost(ctx, cr.Disk)
+		if !ok || n.d.Transport == nil {
+			unreachable = append(unreachable, cr.Disk)
 			continue
 		}
-		c := res.End
-		if res.Sealed {
-			c = int64(res.Seal.CommittedLength)
+		st, err := n.remoteStat(ctx, host, cr.Disk, v.Bucket, id)
+		switch {
+		case isRemoteStatus(err, http.StatusNotFound):
+			markReplica(cr.Disk, catalogue.ReplicaLost, "a volume replica is missing")
+			continue
+		case err != nil:
+			// The host may come back: never treat silence as loss. If another
+			// replica seals, this one is a dud (failed, not lost) below.
+			unreachable = append(unreachable, cr.Disk)
+			continue
 		}
-		good = append(good, rep{d, c})
+		c := st.End
+		if st.Sealed {
+			c = int64(st.Seal.CommittedLength)
+		}
+		good = append(good, rep{cr.Disk, &remoteReplica{n: n, host: host, id: cr.Disk, bucket: v.Bucket, vol: id}, c})
+	}
+	if len(good) == 0 && len(unreachable) > 0 {
+		n.d.Alarms.Raise(AlarmReplicaUnavailable, Critical, "no replica of a volume is reachable")
+		return fmt.Errorf("recover volume: %w", errReplicasUnreachable)
 	}
 	var committed int64
 	var records uint32
@@ -697,27 +762,29 @@ func (n *Node) recoverVolume(ctx context.Context, l catalogue.Lease, v catalogue
 			committed = r.c
 		}
 	}
-	// One seal check for all replicas keeps them byte-identical.
+	// One seal check for all replicas sealed in this pass.
 	chk := n.randUint32()
 	var unsealable []rep
 	for _, r := range good {
-		seal, err := volume.SealFile(r.d.fs, path, committed, epoch, func() uint32 { return chk })
+		seal, err := r.r.sealFile(v.Bucket, id, committed, epoch, func() uint32 { return chk })
 		if err != nil {
 			unsealable = append(unsealable, r)
 			continue
 		}
 		sealed++
 		records = seal.RecordCount
-		if _, _, err := volume.EnsureIdx(r.d.fs, v.Bucket, id); err != nil {
-			return fmt.Errorf("index: %w", err)
-		}
-		rebuilt, err := r.d.store.Ensure(v.Bucket, id)
-		if err != nil {
-			return fmt.Errorf("name index: %w", err)
-		}
-		if rebuilt {
-			n.cnt.indexRebuilds.Add(1)
-		}
+		if lr, ok := r.r.(*localReplica); ok {
+			if _, _, err := volume.EnsureIdx(lr.d.fs, v.Bucket, id); err != nil {
+				return fmt.Errorf("index: %w", err)
+			}
+			rebuilt, err := lr.d.store.Ensure(v.Bucket, id)
+			if err != nil {
+				return fmt.Errorf("name index: %w", err)
+			}
+			if rebuilt {
+				n.cnt.indexRebuilds.Add(1)
+			}
+		} // a remote host builds its indexes as part of the seal
 	}
 	if sealed == 0 && len(good) > 0 {
 		// The replicas are readable but none could be sealed (e.g. IO errors
@@ -727,17 +794,90 @@ func (n *Node) recoverVolume(ctx context.Context, l catalogue.Lease, v catalogue
 		return fmt.Errorf("recover volume: %w", errNoReplicaSealed)
 	}
 	for _, r := range unsealable {
-		_ = n.d.Catalogue.SetReplicaState(ctx, v.ID, r.d.id, catalogue.ReplicaFailed)
-		n.d.Alarms.Raise(AlarmReplicaUnavailable, Critical, "a volume replica could not be sealed")
+		markReplica(r.disk, catalogue.ReplicaFailed, "a volume replica could not be sealed")
+	}
+	if sealed > 0 {
+		// A replica that could not be reached was not sealed: it must not stay
+		// "ok", or a reader could rebuild its index from an unsealed file with
+		// unacknowledged records beyond the committed length.
+		for _, d := range unreachable {
+			markReplica(d, catalogue.ReplicaFailed, "a volume replica could not be reached to seal it")
+		}
 	}
 	if sealed == 0 {
-		committed, records = 0, 0 // no replica is readable: the data is gone
+		committed, records = 0, 0 // no replica exists any more: the data is gone
 	}
 	if err := n.d.Catalogue.FinishSeal(ctx, l, v.ID, epoch, committed, records); err != nil {
 		return err
 	}
 	n.cnt.volumesSealed.Add(1)
 	return nil
+}
+
+func (n *Node) deferRecovery(k shardKey) {
+	n.deferMu.Lock()
+	defer n.deferMu.Unlock()
+	if n.deferred == nil {
+		n.deferred = map[shardKey]bool{}
+	}
+	n.deferred[k] = true
+}
+
+// retryDeferred retries the recoveries Start could not finish because no
+// replica of a volume was reachable.
+func (n *Node) retryDeferred(ctx context.Context) {
+	n.deferMu.Lock()
+	keys := make([]shardKey, 0, len(n.deferred))
+	for k := range n.deferred {
+		keys = append(keys, k)
+	}
+	n.deferMu.Unlock()
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].bucket != keys[j].bucket {
+			return keys[i].bucket < keys[j].bucket
+		}
+		return keys[i].shard < keys[j].shard
+	})
+	for _, k := range keys {
+		b, err := n.d.Catalogue.GetBucket(ctx, k.bucket)
+		done := errors.Is(err, catalogue.ErrBucketNotFound) || (err == nil && b.State == catalogue.BucketDeleted)
+		if err == nil && !done {
+			sh := n.shardOf(b, k.shard)
+			sh.mu.Lock()
+			if sh.leased {
+				done = true // the holder recovered leftovers when it acquired the lease
+			} else if err = sh.acquireLocked(ctx); err == nil {
+				done = true
+			}
+			if sh.leased && sh.open == nil && len(sh.pending) == 0 {
+				_ = sh.releaseLocked(ctx)
+			}
+			sh.mu.Unlock()
+		}
+		if done {
+			n.deferMu.Lock()
+			delete(n.deferred, k)
+			n.deferMu.Unlock()
+		}
+	}
+}
+
+// diskHost returns the node a disk belongs to, from a cache refreshed with
+// the disk states (and on a miss).
+func (n *Node) diskHost(ctx context.Context, id catalogue.DiskID) (catalogue.NodeID, bool) {
+	n.hostsMu.Lock()
+	h, ok := n.hosts[id]
+	n.hostsMu.Unlock()
+	if ok {
+		return h, true
+	}
+	if err := n.refreshDiskStates(ctx); err != nil {
+		return 0, false
+	}
+	n.hostsMu.Lock()
+	defer n.hostsMu.Unlock()
+	h, ok = n.hosts[id]
+	return h, ok
 }
 
 func (n *Node) advertisedAddr() string {

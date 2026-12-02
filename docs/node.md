@@ -111,6 +111,8 @@ The result is `{locator, sha256, volume number}`; metadata is read from the reco
 
 ## 7. Shard leases, restart, Stop
 
+(Milestone 7c changes recovery for replicas on other nodes: unreachable replicas, deferred recovery retried from `tick`; see `docs/replication.md` §13, step 4.)
+
 - First write to (bucket, shard): `AcquireShard` (TTL 30 s); a renewal loop renews at TTL/3. A renewal failure raises `shard-lease-lost`, stops accepting writes for the shard (`503`), seals its open volumes as far as the fence allows, and drops the lease. Before each append batch the committer checks that the lease has at least TTL/3 left on the injected clock; otherwise `503`. Idle shards (no open and no pending volume) release their lease.
 - **Start**: for each local disk, list the catalogue's volumes on it that this node still has open or sealing, acquire the shard lease, seal as in §6 (minimum committed length over the local replicas; with local replicas only this is straightforward), write indexes, `FinishSeal`, release leases. Only then does `Start` return. If the replicas are readable but none can be sealed, `Start` fails with `errNoReplicaSealed` instead of recording the volume as empty. Cost is bounded by the open-volume cap and size cap. Leftover empty files from a crash before registration are ignored.
 - **Stop(ctx)**: refuse new requests, drain in-flight ones, seal all open volumes (same procedure, same as a crash recovery would do), release leases, close handles, join every goroutine. A leak test checks it.

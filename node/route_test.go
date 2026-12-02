@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -165,23 +166,66 @@ func TestNewShardsAreSpreadByPolicy(t *testing.T) {
 	}
 }
 
-func TestOwnerDownMeansUnavailableThenRecovers(t *testing.T) {
+// 7c: a cleanly stopped owner sealed its volumes, whose replicas live on other
+// nodes, so the shard stays readable and writable through the others.
+func TestStoppedOwnerShardMovesOn(t *testing.T) {
 	c := newCluster(t, 3)
 	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("data")); code != 201 {
 		t.Fatal(code)
 	}
 	o := c.owner("bk", "dir/a")
 	other := (o + 1) % 3
-	c.stop(o) // clean stop releases the lease; the shard has volumes on o's disks
-	c.clk.Advance(31 * time.Second)
-	code, _ := c.do(other, "GET", "/b/bk/dir/a", nil)
-	if code != http.StatusServiceUnavailable {
-		t.Fatalf("owner down: got %d, want 503 (its data is unreachable)", code)
+	c.stop(o) // clean stop: seals and releases the lease
+	if code, got := c.do(other, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "data" {
+		t.Fatalf("read with the owner stopped: %d %q", code, got)
+	}
+	if code, _ := c.do(other, "PUT", "/b/bk/dir/a", []byte("v2")); code != 201 {
+		t.Fatalf("write with the owner stopped: %d", code)
+	}
+	c.start(o)
+	if code, got := c.do(o, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "v2" {
+		t.Fatalf("after the old owner returned: %d %q", code, got)
+	}
+}
+
+// An owner that dies with an open volume leaves it unsealed; until takeover
+// (7d) nobody else may finish it, so the shard answers 503 (rule 2), and the
+// owner's restart seals it and serves again.
+func TestDeadOwnerWithOpenVolumeIsUnavailableUntilItReturns(t *testing.T) {
+	c := newCluster(t, 3)
+	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("data")); code != 201 {
+		t.Fatal(code)
+	}
+	o := c.owner("bk", "dir/a")
+	other := (o + 1) % 3
+	// "Crash": the owner can no longer reach the catalogue, so its shutdown
+	// seals nothing and says no goodbye; its volume stays open.
+	c.nodes[o].d.Catalogue = &deadCat{c.cat}
+	_ = c.nodes[o].Stop(context.Background())
+	c.nodes[o] = nil
+	c.clk.Advance(31 * time.Second) // lease and node liveness expire
+	if code, _ := c.do(other, "GET", "/b/bk/dir/a", nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("owner dead with an open volume: %d, want 503", code)
 	}
 	c.start(o)
 	if code, got := c.do(other, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "data" {
 		t.Fatalf("after the owner returned: %d %q", code, got)
 	}
+}
+
+// deadCat refuses every call that changes state: a node that lost the catalogue.
+type deadCat struct{ catalogue.Catalogue }
+
+func (deadCat) BeginSeal(context.Context, catalogue.Lease, catalogue.VolumeID) (uint32, error) {
+	return 0, catalogue.ErrUnavailable
+}
+func (deadCat) RenewShard(context.Context, catalogue.Lease) error   { return catalogue.ErrUnavailable }
+func (deadCat) ReleaseShard(context.Context, catalogue.Lease) error { return catalogue.ErrUnavailable }
+func (deadCat) Goodbye(context.Context, catalogue.NodeID, [16]byte) error {
+	return catalogue.ErrUnavailable
+}
+func (deadCat) Heartbeat(context.Context, catalogue.NodeBeat, []catalogue.DiskBeat) (catalogue.Meta, error) {
+	return catalogue.Meta{}, catalogue.ErrUnavailable
 }
 
 func TestLostResponseThenRetryDedups(t *testing.T) {
@@ -296,11 +340,11 @@ func (d *downCat) GetBucket(ctx context.Context, name string) (catalogue.Bucket,
 // what a node sees when a lease is granted just after it looked.
 type hideOwner struct {
 	catalogue.Catalogue
-	hide bool
+	hide atomic.Bool
 }
 
 func (h *hideOwner) ShardOwner(ctx context.Context, b string, s int) (catalogue.Owner, bool, error) {
-	if h.hide {
+	if h.hide.Load() {
 		return catalogue.Owner{}, false, nil
 	}
 	return h.Catalogue.ShardOwner(ctx, b, s)
@@ -329,12 +373,14 @@ func TestLeaseRaceOnNewShardIsRetriedByTheRouter(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The receiver and the chosen node both fail to see it at first.
-	hr := &hideOwner{Catalogue: c.cat, hide: true}
-	hc := &hideOwner{Catalogue: c.cat, hide: true}
+	hr := &hideOwner{Catalogue: c.cat}
+	hc := &hideOwner{Catalogue: c.cat}
+	hr.hide.Store(true)
+	hc.hide.Store(true)
 	c.nodes[recv].d.Catalogue, c.nodes[chosen].d.Catalogue = hr, hc
 	c.nodes[recv].d.OwnerPolicy = fixedOwner{c.ids[chosen]}
 	// After the first forward the receiver sees the truth.
-	c.net.OnDeliver(func() { hr.hide = false })
+	c.net.OnDeliver(func() { hr.hide.Store(false) })
 
 	if code, _ := c.do(recv, "PUT", "/b/bk/dir/a", []byte("raced")); code != 201 {
 		t.Fatalf("raced first write: %d, want 201 via the router's retry", code)
@@ -342,7 +388,7 @@ func TestLeaseRaceOnNewShardIsRetriedByTheRouter(t *testing.T) {
 	if m := c.nodes[chosen].Metrics().Snapshot().Counters["misdirected"]; m != 1 {
 		t.Fatalf("the chosen node should have answered 421 once, got %d", m)
 	}
-	hc.hide = false
+	hc.hide.Store(false)
 	if code, got := c.do(1, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "raced" {
 		t.Fatalf("read back %d %q", code, got)
 	}

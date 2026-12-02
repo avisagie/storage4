@@ -49,6 +49,10 @@ type openVolume struct {
 	done   chan struct{}
 
 	final int64 // committed length to seal at, fixed once the committer stopped
+	// acked is the length after the last batch acknowledged on all replicas
+	// (written by the committer only). The owner seals at this length
+	// (docs/replication.md §5.4), not at what replicas report.
+	acked int64
 
 	lastWrite atomic.Int64 // Unix nanoseconds on the injected clock
 	fsyncs    *counters
@@ -62,6 +66,9 @@ func newOpenVolume(vol catalogue.Volume, reps []replica, c *counters, now func()
 		fsyncs: c, now: now,
 	}
 	ov.lastWrite.Store(now().UnixNano())
+	if len(reps) > 0 {
+		ov.acked = reps[0].committed() // the header: nothing appended yet
+	}
 	return ov
 }
 
@@ -208,22 +215,12 @@ func (ov *openVolume) commit(batch []*appendReq) error {
 		}
 		return err
 	}
+	ov.acked = ov.reps[0].committed() // all replicas succeeded and agree
 	ov.lastWrite.Store(ov.now().UnixNano())
 	for i, r := range batch {
 		r.resp <- appendResp{loc: res[0].locs[i]}
 	}
 	return nil
-}
-
-// committed returns the minimum acknowledged length over the replicas.
-func (ov *openVolume) committed() int64 {
-	min := int64(-1)
-	for _, r := range ov.reps {
-		if c := r.committed(); min < 0 || c < min {
-			min = c
-		}
-	}
-	return min
 }
 
 // released gives back the open-volume slots the replicas held on their disks.

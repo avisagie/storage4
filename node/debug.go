@@ -1,6 +1,9 @@
 package node
 
-import "slices"
+import (
+	"fmt"
+	"slices"
+)
 
 // DebugVolume describes one open volume for tests and the simulator.
 type DebugVolume struct {
@@ -20,6 +23,9 @@ type DebugState struct {
 	// Forwards counts requests this node relayed to a peer; OwnerRequests
 	// counts object requests it executed itself (as the shard owner).
 	Forwards, OwnerRequests uint64
+	// DeferredShards are "bucket/shard" keys whose leftover volumes could
+	// not be recovered at Start (replicas unreachable); tick retries them.
+	DeferredShards []string
 }
 
 // DebugState returns the snapshot.
@@ -32,6 +38,12 @@ func (n *Node) DebugState() DebugState {
 		}
 		st.OpenVolumes = append(st.OpenVolumes, dv)
 	}
+	n.deferMu.Lock()
+	for k := range n.deferred {
+		st.DeferredShards = append(st.DeferredShards, fmt.Sprintf("%s/%d", k.bucket, k.shard))
+	}
+	n.deferMu.Unlock()
+	slices.Sort(st.DeferredShards)
 	slices.SortFunc(st.OpenVolumes, func(a, b DebugVolume) int {
 		switch {
 		case a.ID < b.ID:

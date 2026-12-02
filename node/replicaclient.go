@@ -49,6 +49,18 @@ func (n *Node) replicaCall(ctx context.Context, host catalogue.NodeID, verb stri
 	return resp.Status, out, nil
 }
 
+// remoteStatusError is a replica verb answered with a non-200 status.
+type remoteStatusError struct {
+	verb   string
+	status int
+}
+
+func (e *remoteStatusError) Error() string {
+	return fmt.Sprintf("%v: %s: status %d", errReplicaRemote, e.verb, e.status)
+}
+
+func (e *remoteStatusError) Unwrap() error { return errReplicaRemote }
+
 func statusErr(verb string, status int) error {
 	switch status {
 	case http.StatusInsufficientStorage:
@@ -56,7 +68,13 @@ func statusErr(verb string, status int) error {
 	case http.StatusUnprocessableEntity:
 		return fmt.Errorf("%w: %s: %w", errReplicaRemote, verb, volume.ErrShortReplica)
 	}
-	return fmt.Errorf("%w: %s: status %d", errReplicaRemote, verb, status)
+	return &remoteStatusError{verb, status}
+}
+
+// isRemoteStatus reports whether err is a replica verb answered with status.
+func isRemoteStatus(err error, status int) bool {
+	var e *remoteStatusError
+	return errors.As(err, &e) && e.status == status
 }
 
 // remoteReplica is a replica on a disk of another node, written through that

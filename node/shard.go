@@ -28,6 +28,9 @@ var (
 	// errNoReplicaSealed: the volume's replicas are readable but none could be
 	// sealed; the volume is left unsealed (503).
 	errNoReplicaSealed = errors.New("node: no replica could be sealed")
+	// errReplicasUnreachable: no replica of a volume answered (hosts down or
+	// partitioned); nothing is known, so nothing is recorded (503).
+	errReplicasUnreachable = errors.New("node: no replica of a volume is reachable")
 	// errNoIntactReplica: the record exists but every replica is corrupt (500).
 	errNoIntactReplica = errors.New("node: no intact replica of a record")
 )
@@ -206,18 +209,17 @@ func (sh *shard) openNewLocked(ctx context.Context) (*openVolume, error) {
 	if len(sh.n.openVolumes()) >= n.cfg.MaxOpenVolumes {
 		return nil, errTooManyOpen
 	}
-	disks := n.placement()
-	if len(disks) < ReplicaCount {
-		n.d.Alarms.Raise(AlarmReplicaUnavailable, Critical, "fewer than 3 usable disks")
-		return nil, errNoReplicaSet
-	}
 	id, err := n.ids.allocate()
 	if err != nil {
 		return nil, err
 	}
+	chosen, err := n.place(ctx, uint64(id))
+	if err != nil {
+		return nil, err
+	}
 	params := catalogue.OpenParams{ID: id, FormatMajor: format.Major, FormatMinor: format.Minor}
-	for _, d := range disks {
-		params.Disks = append(params.Disks, d.id)
+	for _, d := range chosen {
+		params.Disks = append(params.Disks, d.ID)
 	}
 	vol, err := n.d.Catalogue.OpenVolume(ctx, sh.lease, params)
 	if err != nil {
@@ -228,20 +230,30 @@ func (sh *shard) openNewLocked(ctx context.Context) (*openVolume, error) {
 		ShardCount: uint32(sh.shards), VolumeNumber: uint64(vol.VolumeNumber),
 		CreatedUnixNano: n.d.Clock.Now().UnixNano(), Epoch: vol.Epoch, Bucket: sh.bucket,
 	}
+	// Every replica draws the same check sequence from these seeds, so the
+	// replicas are byte-identical and one locator serves them all.
 	seed1, seed2 := n.randPair()
 	var reps []replica
 	var createErr error
-	for _, d := range disks {
-		// Every replica draws the same check sequence, so the replicas are
-		// byte-identical and one locator serves them all.
-		pcg := rand.New(rand.NewPCG(seed1, seed2))
-		w, err := volume.Create(d.fs, hdr, volume.Options{MaxSize: n.cfg.VolumeMaxSize, Rand: pcg.Uint32})
+	for _, pd := range chosen {
+		if d := n.byID[pd.ID]; d != nil {
+			pcg := rand.New(rand.NewPCG(seed1, seed2))
+			w, err := volume.Create(d.fs, hdr, volume.Options{MaxSize: n.cfg.VolumeMaxSize, Rand: pcg.Uint32})
+			if err != nil {
+				createErr = fmt.Errorf("%w: %w", errReplicaCreate, err)
+				d.markSuspect(n.d.Clock.Now())
+				break
+			}
+			reps = append(reps, &localReplica{d: d, w: w})
+			continue
+		}
+		r, err := n.createRemoteReplica(ctx, pd.Node, pd.ID, hdr, seed1, seed2, n.cfg.VolumeMaxSize)
 		if err != nil {
 			createErr = fmt.Errorf("%w: %w", errReplicaCreate, err)
-			d.markSuspect(n.d.Clock.Now())
+			n.suspects.mark(pd.ID, n.d.Clock.Now())
 			break
 		}
-		reps = append(reps, &localReplica{d: d, w: w})
+		reps = append(reps, r)
 	}
 	if createErr != nil {
 		for _, r := range reps {
@@ -282,7 +294,7 @@ func (sh *shard) sealOpen(ctx context.Context, ov *openVolume, reason string) er
 func (sh *shard) sealOpenLocked(ctx context.Context, ov *openVolume, reason string) error {
 	n := sh.n
 	ov.close()
-	ov.final = ov.committed()
+	ov.final = ov.acked
 	sh.open = nil
 	ov.released()
 	n.volumeClosed(ov)
@@ -509,7 +521,16 @@ func (sh *shard) lookup(ctx context.Context, name string) (f *found, uncertain b
 // A volume with no records is skipped, never uncertain.
 func (sh *shard) lookupExcluding(ctx context.Context, name string, excl exclusions) (f *found, uncertain bool, err error) {
 	sh.mu.Lock()
-	if err := sh.loadLocked(ctx); err != nil {
+	load := sh.loadLocked
+	if !sh.leased && sh.n.d.Transport != nil {
+		// Serving a shard we do not hold (all its volumes sealed, or a read
+		// of a shard with no lease): other nodes may have written and sealed
+		// volumes since we last looked, so read the list now. A holder needs
+		// no refresh: nobody else writes while it holds the lease, and
+		// acquiring the lease refreshes.
+		load = sh.refreshLocked
+	}
+	if err := load(ctx); err != nil {
 		sh.mu.Unlock()
 		return nil, false, err
 	}
@@ -609,17 +630,23 @@ func (sh *shard) lookupSealed(v catalogue.Volume, name string, excl exclusions) 
 		// between registration and its files (recovery seals it at length 0).
 		return nil, false, nil
 	}
+	n := sh.n
 	sawExcluded := false
+	// Local replicas first, then remote ones (docs/replication.md §6). A "not
+	// found" from any replica is authoritative for the volume: replicas are
+	// identical up to the committed length.
+	var remote []catalogue.Replica
 	for _, rep := range v.Replicas {
 		if rep.State != catalogue.ReplicaOK {
 			continue
 		}
-		d := sh.n.byID[rep.Disk]
-		if d == nil {
+		if excl[exclKey{rep.Disk, v.ID}] {
+			sawExcluded = true
 			continue
 		}
-		if excl[exclKey{d.id, v.ID}] {
-			sawExcluded = true
+		d := n.byID[rep.Disk]
+		if d == nil {
+			remote = append(remote, rep)
 			continue
 		}
 		hit, err := d.store.Lookup(sh.bucket, uint64(v.ID), name)
@@ -630,6 +657,27 @@ func (sh *shard) lookupSealed(v catalogue.Volume, name string, excl exclusions) 
 			continue
 		}
 		return &found{disk: d.id, vol: v.ID, head: hit.Head, release: hit.Release, volumeNum: v.VolumeNumber}, false, nil
+	}
+	if n.d.Transport != nil {
+		ctx := context.Background()
+		for _, rep := range remote {
+			host, ok := n.diskHost(ctx, rep.Disk)
+			if !ok {
+				continue
+			}
+			loc, err := n.remoteLookup(ctx, host, rep.Disk, sh.bucket, uint64(v.ID), name)
+			if errors.Is(err, nameindex.ErrNotFound) {
+				return nil, false, nil
+			}
+			if err != nil {
+				continue
+			}
+			h, release, err := n.remoteReadHead(ctx, host, rep.Disk, sh.bucket, uint64(v.ID), loc, name)
+			if err != nil {
+				continue
+			}
+			return &found{disk: rep.Disk, vol: v.ID, head: h, release: release, volumeNum: v.VolumeNumber}, false, nil
+		}
 	}
 	if sawExcluded {
 		return nil, false, errNoIntactReplica

@@ -99,14 +99,23 @@ func peerOnly(w http.ResponseWriter) bool { _, ok := w.(*internalWriter); return
 func (n *Node) resolve(ctx context.Context, b catalogue.Bucket, idx int, write, forwarded, fresh bool) (catalogue.NodeID, error) {
 	key := shardKey{b.Name, idx}
 	now := n.d.Clock.Now()
+	// We hold the lease: we are the owner, no catalogue read needed.
+	if n.holdsLease(key) {
+		return n.nodeID, nil
+	}
 	if !forwarded && !fresh {
 		if t, ok := n.routes.get(key, now); ok {
 			return t, nil
 		}
 	}
 	cat := n.d.Catalogue
+	// Only other nodes are cached. "Myself" is never cached: after we give
+	// the lease up, another node may take the shard, and a cached "me" would
+	// make us serve it from stale state (found by the simulator, seed 1920).
 	remember := func(t catalogue.NodeID) (catalogue.NodeID, error) {
-		n.routes.put(key, t, now.Add(n.cfg.LeaseTTL/3))
+		if t != n.nodeID {
+			n.routes.put(key, t, now.Add(n.cfg.LeaseTTL/3))
+		}
 		return t, nil
 	}
 	o, held, err := cat.ShardOwner(ctx, b.Name, idx)
@@ -124,7 +133,11 @@ func (n *Node) resolve(ctx context.Context, b catalogue.Bucket, idx int, write, 
 	if err != nil {
 		return 0, err
 	}
-	if len(vols) > 0 {
+	// Rule 2 applies while the shard has a volume that is not sealed: only
+	// its owner can finish it (takeover is milestone 7d). Once every volume is
+	// sealed its replicas are readable from any node, so with a transport the
+	// shard is free like a new one (docs/replication.md §7).
+	if len(vols) > 0 && (n.d.Transport == nil || !allSealed(vols)) {
 		t := catalogue.NodeID(uint64(vols[0].ID) >> 48) // newest volume first; the node part of its ID
 		if t != n.nodeID && !isLive(live, t) {
 			return 0, errOwnerUnreachable
@@ -166,6 +179,28 @@ func (n *Node) resolve(ctx context.Context, b catalogue.Bucket, idx int, write, 
 		t = n.nodeID // nobody eligible: our own handler reports the shortage
 	}
 	return t, nil
+}
+
+// holdsLease reports whether this node holds the shard's lease.
+func (n *Node) holdsLease(k shardKey) bool {
+	n.mu.Lock()
+	sh := n.shards[k]
+	n.mu.Unlock()
+	if sh == nil {
+		return false
+	}
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	return sh.leased
+}
+
+func allSealed(vols []catalogue.Volume) bool {
+	for _, v := range vols {
+		if v.State != catalogue.VolumeSealed {
+			return false
+		}
+	}
+	return true
 }
 
 func isLive(live []catalogue.NodeInfo, id catalogue.NodeID) bool {
