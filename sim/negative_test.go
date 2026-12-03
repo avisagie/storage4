@@ -216,7 +216,7 @@ func TestRoutingChecksFire(t *testing.T) {
 
 	ok := mk()
 	ok.forwards[0], ok.owned[1] = 1, 1
-	if err := checkRouting(0, ok, 1, names); err != nil {
+	if err := checkRouting(0, ok, func(int) int { return 1 }, names); err != nil {
 		t.Fatalf("a normal forward is fine: %v", err)
 	}
 
@@ -224,22 +224,22 @@ func TestRoutingChecksFire(t *testing.T) {
 	// request was forwarded again).
 	chain := mk()
 	chain.forwards[0], chain.forwards[1] = 1, 1
-	wantErr(t, checkRouting(0, chain, 2, names), "invariant 10")
+	wantErr(t, checkRouting(0, chain, func(int) int { return 2 }, names), "invariant 10")
 
 	// Invariant 10: more than two relays for one client request.
 	loop := mk()
 	loop.forwards[0] = 3
-	wantErr(t, checkRouting(0, loop, 1, names), "invariant 10")
+	wantErr(t, checkRouting(0, loop, func(int) int { return 1 }, names), "invariant 10")
 
 	// Invariant 11: a node executes as owner while another holds the lease.
 	wrong := mk()
 	wrong.owned[2] = 1
-	wantErr(t, checkRouting(0, wrong, 1, names), "invariant 11")
+	wantErr(t, checkRouting(0, wrong, func(int) int { return 1 }, names), "invariant 11")
 
 	// No lease holder after the request (a read of an empty shard): allowed anywhere.
 	none := mk()
 	none.owned[2] = 1
-	if err := checkRouting(0, none, -1, names); err != nil {
+	if err := checkRouting(0, none, func(int) int { return -1 }, names); err != nil {
 		t.Fatalf("unowned shard: %v", err)
 	}
 }

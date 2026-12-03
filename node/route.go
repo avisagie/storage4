@@ -191,7 +191,9 @@ func (n *Node) holdsLease(k shardKey) bool {
 	}
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	return sh.leased
+	// Past leaseUntil the lease may be another node's by now: resolve through
+	// the catalogue like any other node (docs/handover.md §5).
+	return sh.leased && sh.leaseValid(n.d.Clock.Now())
 }
 
 func allSealed(vols []catalogue.Volume) bool {

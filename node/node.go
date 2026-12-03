@@ -329,7 +329,7 @@ func (sh *shard) releaseLocked(ctx context.Context) error {
 	if !sh.leased {
 		return nil
 	}
-	sh.leased = false
+	sh.unleasedLocked()
 	return sh.n.d.Catalogue.ReleaseShard(ctx, sh.lease)
 }
 
@@ -555,7 +555,7 @@ func (n *Node) tick(ctx context.Context) {
 				_ = sh.releaseLocked(ctx) // idle shards give their lease back
 			case sh.leased && !now.Before(sh.renewedAt.Add(n.cfg.LeaseTTL/3)):
 				if err := n.d.Catalogue.RenewShard(ctx, sh.lease); err == nil {
-					sh.renewedAt = now
+					sh.renewedLocked(now)
 				} else if errors.Is(err, catalogue.ErrLeaseLost) || errors.Is(err, catalogue.ErrBucketDeleted) {
 					sh.dropLeaseLocked()
 				}

@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"storage4/catalogue"
@@ -22,6 +23,9 @@ var (
 	errNoReplicaSet = errors.New("node: no healthy replica set")
 	// errLeaseUnavailable: the shard lease cannot be held (503).
 	errLeaseUnavailable = errors.New("node: shard lease unavailable")
+	// errLeaseExpired: the lease ran out by this node's clock before a batch
+	// could be acknowledged (docs/handover.md §5). Wraps errLeaseUnavailable.
+	errLeaseExpired = fmt.Errorf("%w: lease expired before the acknowledgement", errLeaseUnavailable)
 	// errLookupUncertain: a volume that may hold a newer version of the name
 	// cannot be read, so no older version may answer (503).
 	errLookupUncertain = errors.New("node: lookup uncertain, a volume is unreadable")
@@ -62,8 +66,14 @@ type shard struct {
 	leased    bool
 	lease     catalogue.Lease
 	renewedAt time.Time
-	sealed    []catalogue.Volume
-	open      *openVolume
+	// leaseUntil (Unix nanoseconds on this node's clock, 0 when not leased):
+	// the node acts as owner (acknowledges, serves owner reads) only before
+	// it. It is the clock reading taken before the last successful acquire or
+	// renew, plus LeaseTTL minus a margin of LeaseTTL/3 (docs/handover.md §5).
+	// Atomic so the committer can check it without the shard lock.
+	leaseUntil atomic.Int64
+	sealed     []catalogue.Volume
+	open       *openVolume
 	// pending: volumes closed for writes whose seal did not complete (catalogue
 	// unreachable, no replica sealable). Their acknowledged records stay
 	// visible to lookups through the in-memory name map until the seal is
@@ -140,7 +150,7 @@ func (sh *shard) acquireLocked(ctx context.Context) error {
 			return nil
 		}
 		if err := n.d.Catalogue.RenewShard(ctx, sh.lease); err == nil {
-			sh.renewedAt = now
+			sh.renewedLocked(now)
 			return nil
 		} else if errors.Is(err, catalogue.ErrLeaseLost) || errors.Is(err, catalogue.ErrBucketDeleted) {
 			sh.dropLeaseLocked()
@@ -152,11 +162,57 @@ func (sh *shard) acquireLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	sh.lease, sh.leased, sh.renewedAt = l, true, now
+	sh.lease, sh.leased = l, true
+	sh.renewedLocked(now)
 	if err := sh.refreshLocked(ctx); err != nil {
 		return err
 	}
 	return sh.recoverLeftoversLocked(ctx)
+}
+
+// renewedLocked records a successful acquire or renew whose call started at
+// now (the node's clock read before the call, so the catalogue's expiry is
+// never earlier than what the node assumes).
+func (sh *shard) renewedLocked(now time.Time) {
+	sh.renewedAt = now
+	ttl := sh.n.cfg.LeaseTTL
+	sh.leaseUntil.Store(now.Add(ttl - ttl/3).UnixNano())
+}
+
+// unleasedLocked forgets the lease locally.
+func (sh *shard) unleasedLocked() {
+	sh.leased = false
+	sh.leaseUntil.Store(0)
+}
+
+// leaseValid reports whether this node may act as the shard's owner at now:
+// acknowledge appends and answer reads from its in-memory state.
+func (sh *shard) leaseValid(now time.Time) bool {
+	return now.UnixNano() < sh.leaseUntil.Load()
+}
+
+// confirmLeaseLocked makes sure a held lease is still valid before the node
+// acts as owner: past leaseUntil it renews, drops the lease if the catalogue
+// says it is lost, and fails (503) if the catalogue cannot say.
+func (sh *shard) confirmLeaseLocked(ctx context.Context) error {
+	if !sh.leased {
+		return nil
+	}
+	now := sh.n.d.Clock.Now()
+	if sh.leaseValid(now) {
+		return nil
+	}
+	err := sh.n.d.Catalogue.RenewShard(ctx, sh.lease)
+	switch {
+	case err == nil:
+		sh.renewedLocked(now)
+		return nil
+	case errors.Is(err, catalogue.ErrLeaseLost), errors.Is(err, catalogue.ErrBucketDeleted):
+		sh.dropLeaseLocked()
+		return nil
+	default:
+		return fmt.Errorf("%w: %w", errLeaseUnavailable, err)
+	}
 }
 
 // dropLeaseLocked forgets the lease after it was lost: the open volume's
@@ -179,7 +235,7 @@ func (sh *shard) abandonLocked() {
 		sh.n.volumeClosed(sh.open)
 		sh.open = nil
 	}
-	sh.leased = false
+	sh.unleasedLocked()
 }
 
 // recoverLeftoversLocked seals every volume of this shard that is not sealed
@@ -431,7 +487,7 @@ func (sh *shard) sealVolumeLocked(ctx context.Context, ov *openVolume, reason st
 	}
 	if err != nil {
 		if errors.Is(err, catalogue.ErrLeaseLost) {
-			sh.leased = false
+			sh.unleasedLocked()
 		}
 		return fmt.Errorf("seal (%s): %w", reason, err)
 	}
@@ -557,6 +613,13 @@ func (sh *shard) lookup(ctx context.Context, name string) (f *found, uncertain b
 // A volume with no records is skipped, never uncertain.
 func (sh *shard) lookupExcluding(ctx context.Context, name string, excl exclusions) (f *found, uncertain bool, err error) {
 	sh.mu.Lock()
+	// An owner whose lease ran out by its own clock must not answer from its
+	// in-memory state before it knows the lease is still its own: a new owner
+	// may have written newer versions (zombie reads, docs/handover.md §5).
+	if err := sh.confirmLeaseLocked(ctx); err != nil {
+		sh.mu.Unlock()
+		return nil, false, err
+	}
 	load := sh.loadLocked
 	if !sh.leased && sh.n.d.Transport != nil {
 		// Serving a shard we do not hold (all its volumes sealed, or a read

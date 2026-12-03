@@ -60,7 +60,11 @@ type diskRow struct {
 type Catalogue struct {
 	clk     clock.Clock
 	nodeTTL time.Duration
+	*state
+}
 
+// state is the shared data behind every handle of one catalogue (WithClock).
+type state struct {
 	mu         sync.Mutex
 	meta       catalogue.Meta
 	buckets    map[string]*bucketRow
@@ -83,8 +87,8 @@ func New(clk clock.Clock, meta catalogue.Meta, o catalogue.Options) *Catalogue {
 	if o.NodeTTL <= 0 {
 		o.NodeTTL = 30 * time.Second
 	}
-	return &Catalogue{
-		clk: clk, nodeTTL: o.NodeTTL, meta: meta,
+	return &Catalogue{clk: clk, nodeTTL: o.NodeTTL, state: &state{
+		meta:       meta,
 		buckets:    map[string]*bucketRow{},
 		shards:     map[shardKey]*shardRow{},
 		volumes:    map[catalogue.VolumeID]*volRow{},
@@ -93,7 +97,15 @@ func New(clk clock.Clock, meta catalogue.Meta, o catalogue.Options) *Catalogue {
 		nodes:      map[catalogue.NodeID]*nodeRow{},
 		nodeByName: map[string]catalogue.NodeID{},
 		disks:      map[catalogue.DiskID]*diskRow{},
-	}
+	}}
+}
+
+// WithClock returns a handle on the same catalogue that reads time from clk.
+// Production nodes each pass their own clock to their catalogue client, so
+// lease expiry is judged by the caller's clock (docs/catalogue.md); the
+// simulator gives each node such a handle to model clock offsets.
+func (c *Catalogue) WithClock(clk clock.Clock) *Catalogue {
+	return &Catalogue{clk: clk, nodeTTL: c.nodeTTL, state: c.state}
 }
 
 var _ catalogue.Catalogue = (*Catalogue)(nil)

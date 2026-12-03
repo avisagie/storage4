@@ -113,6 +113,13 @@ func (n *Node) put(ctx context.Context, b catalogue.Bucket, name string, r putRe
 			if err := sh.sealOpen(ctx, ov, "replica failure"); err != nil {
 				return false, err
 			}
+		case errors.Is(err, errLeaseExpired):
+			// Not acknowledged: seal at the acked length if the catalogue
+			// still says the lease is ours (that cuts the batch off);
+			// otherwise the volume is left to the next holder. No retry here:
+			// the client's retry finds the current owner.
+			_ = sh.sealOpen(ctx, ov, "lease expired")
+			return false, err
 		case errors.Is(err, errVolumeClosed):
 			// Another request is sealing it; take the next volume.
 		default:

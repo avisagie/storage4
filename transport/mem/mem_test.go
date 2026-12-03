@@ -127,3 +127,49 @@ func TestCancelledContext(t *testing.T) {
 		t.Fatalf("cancelled: %v calls=%d", err, h.calls)
 	}
 }
+
+func TestDelayParksUntilDelivered(t *testing.T) {
+	n, a, h := setup(t)
+	n.Delay(1, 2, "/internal/")
+	// Not matching the prefix: delivered normally, the rule stays queued.
+	if _, err := fwd(a); err != nil || h.calls != 1 {
+		t.Fatalf("non-matching request: err %v, calls %d", err, h.calls)
+	}
+	req := &transport.Request{Method: "POST", Path: "/internal/replica/x", Body: []byte("late")}
+	_, err := a.Forward(context.Background(), 2, req)
+	if !errors.Is(err, transport.ErrNetwork) {
+		t.Fatalf("parked request: err %v, want ErrNetwork (timeout)", err)
+	}
+	req.Body[0] = 'X' // the sender may reuse its buffer: the parked copy is its own
+	if h.calls != 1 || n.Parked() != 1 {
+		t.Fatalf("calls %d, parked %d", h.calls, n.Parked())
+	}
+	// The next matching request goes through: one rule, one request.
+	if _, err := a.Forward(context.Background(), 2, req); err != nil || h.calls != 2 {
+		t.Fatalf("second request: err %v, calls %d", err, h.calls)
+	}
+	n.Heal() // parked requests survive a heal
+	st, err := n.DeliverParked(0)
+	if err != nil || st != http.StatusCreated || h.calls != 3 || h.body != "late" || h.from != "1" {
+		t.Fatalf("late delivery: status %d err %v calls %d body %q from %q", st, err, h.calls, h.body, h.from)
+	}
+	if n.Parked() != 0 {
+		t.Fatalf("parked %d after delivery", n.Parked())
+	}
+}
+
+func TestParkedRequestToAGonePeerIsLost(t *testing.T) {
+	n := New()
+	stop := n.Endpoint(2).Serve(&echo{})
+	n.Delay(1, 2, "")
+	if _, err := fwd(n.Endpoint(1)); err == nil {
+		t.Fatal("want timeout")
+	}
+	stop()
+	if _, err := n.DeliverParked(0); !errors.Is(err, transport.ErrNetwork) {
+		t.Fatalf("err %v, want ErrNetwork", err)
+	}
+	if n.Parked() != 0 {
+		t.Fatal("lost request still parked")
+	}
+}

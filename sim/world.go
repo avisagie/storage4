@@ -29,6 +29,9 @@ type Config struct {
 	Steps   int // default 150
 	Buckets int // default 4 (bucket i lives on node i mod Nodes)
 	Names   int // name pool per bucket, default 4
+	// Races adds race steps (concurrent requests). Such runs are not
+	// reproducible beyond the barrier and are not hash-checked (docs/sim.md).
+	Races bool
 }
 
 func (c Config) withDefaults() Config {
@@ -61,10 +64,13 @@ type nodeCat struct {
 	catalogue.Catalogue
 	w    *World
 	dead atomic.Bool
+	// cut: this node cannot reach the catalogue but still reaches its peers
+	// (a one-node catalogue partition; the zombie-owner case, docs/handover.md §5).
+	cut atomic.Bool
 }
 
 func (c *nodeCat) down() error {
-	if c.dead.Load() || c.w.outage.Load() {
+	if c.dead.Load() || c.cut.Load() || c.w.outage.Load() {
 		return catalogue.ErrUnavailable
 	}
 	return nil
@@ -197,6 +203,21 @@ func (a *simAlarms) count(id node.AlarmID) int {
 	return a.raised[id]
 }
 
+// offsetClock is one node's view of the shared virtual clock: shifted by a
+// fixed offset, running at the same rate (docs/handover.md §9).
+type offsetClock struct {
+	base *clock.Fake
+	off  time.Duration
+}
+
+func (c *offsetClock) Now() time.Time                         { return c.base.Now().Add(c.off) }
+func (c *offsetClock) After(d time.Duration) <-chan time.Time { return c.base.After(d) }
+
+// maxClockOffset bounds the per-node clock offsets: below the lease margin
+// (docs/handover.md §5), so offsets alone may hasten a handover but never let
+// an old owner act on a lease it should know has run out.
+const maxClockOffset = 1500 * time.Millisecond
+
 type simNode struct {
 	idx   int
 	name  string
@@ -204,6 +225,7 @@ type simNode struct {
 	mems  []*disk.Mem
 	flts  []*disk.Faulty
 	cat   *nodeCat
+	clk   *offsetClock
 	alarm simAlarms
 	n     *node.Node
 	start int // number of Starts so far, seeds the node's random source
@@ -271,7 +293,8 @@ func New(cfg Config) (*World, error) {
 	ctx := context.Background()
 	for i := range cfg.Nodes {
 		sn := &simNode{idx: i, name: fmt.Sprintf("n%d", i+1)}
-		sn.cat = &nodeCat{Catalogue: w.cat, w: w}
+		sn.clk = &offsetClock{base: w.clk}
+		sn.cat = &nodeCat{Catalogue: w.cat.WithClock(sn.clk), w: w}
 		id, err := w.cat.AssignNodeID(ctx, sn.name)
 		if err != nil {
 			return nil, err
@@ -310,6 +333,11 @@ func (w *World) nodeConfig(sn *simNode) node.Config {
 func (w *World) startNode(sn *simNode) error {
 	sn.start++
 	sn.cat.dead.Store(false)
+	sn.cat.cut.Store(false)
+	// A new clock offset per process start, from its own stream so the
+	// workload's random choices do not shift with it.
+	or := rand.New(rand.NewPCG(w.cfg.Seed, 0xc10c+uint64(sn.idx)<<16+uint64(sn.start)))
+	sn.clk.off = time.Duration(or.Int64N(int64(2*maxClockOffset+1))) - maxClockOffset
 	fss := make([]disk.FS, len(sn.flts))
 	for i, f := range sn.flts {
 		fss[i] = f
@@ -319,7 +347,7 @@ func (w *World) startNode(sn *simNode) error {
 		seed[8+i] = byte(w.cfg.Seed >> (8 * i))
 	}
 	n, err := node.Start(context.Background(), w.nodeConfig(sn), node.Deps{
-		Clock: w.clk, Rand: rand.NewChaCha8(seed), Disks: fss, Catalogue: sn.cat, Transport: w.net.Endpoint(sn.id), Alarms: &sn.alarm,
+		Clock: sn.clk, Rand: rand.NewChaCha8(seed), Disks: fss, Catalogue: sn.cat, Transport: w.net.Endpoint(sn.id), Alarms: &sn.alarm,
 		Logger: slog.New(slog.NewTextHandler(&w.logs, &slog.HandlerOptions{Level: slog.LevelWarn}))})
 	if err != nil {
 		return fmt.Errorf("start %s: %w", sn.name, err)

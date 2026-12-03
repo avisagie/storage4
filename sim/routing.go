@@ -4,14 +4,26 @@ import (
 	"context"
 	"fmt"
 
+	"storage4/catalogue"
+
 	"storage4/names"
 )
 
 // ownerOf returns the index of the node holding the lease of the name's
-// shard, or -1 (bucket unknown, or nobody holds it).
-func (w *World) ownerOf(bucket, name string) int {
+// shard, or -1 (bucket unknown, or nobody holds it), by the sim's base clock.
+func (w *World) ownerOf(bucket, name string) int { return w.ownerSeen(w.cat, bucket, name) }
+
+// ownerSeenBy is ownerOf judged by node i's own clock: lease expiry depends on
+// the caller's clock (docs/catalogue.md rule 2), so with clock offsets nodes
+// may disagree near an expiry. Equal to ownerOf when the offsets are zero
+// (approved 2026-12-03).
+func (w *World) ownerSeenBy(i int, bucket, name string) int {
+	return w.ownerSeen(w.nodes[i].cat.Catalogue, bucket, name)
+}
+
+func (w *World) ownerSeen(cat catalogue.Catalogue, bucket, name string) int {
 	ctx := context.Background()
-	b, err := w.cat.GetBucket(ctx, bucket)
+	b, err := cat.GetBucket(ctx, bucket)
 	if err != nil {
 		return -1
 	}
@@ -19,7 +31,7 @@ func (w *World) ownerOf(bucket, name string) int {
 	if err != nil {
 		return -1
 	}
-	o, ok, err := w.cat.ShardOwner(ctx, bucket, int(s))
+	o, ok, err := cat.ShardOwner(ctx, bucket, int(s))
 	if err != nil || !ok {
 		return -1
 	}
@@ -60,7 +72,8 @@ func (w *World) routed(sn *simNode, method, bucket, name string, body []byte) (r
 			w.lastUncertain = true
 		}
 	}
-	return r, checkRouting(sn.idx, d, w.ownerOf(bucket, name), w.nodeNames())
+	holder := func(i int) int { return w.ownerSeenBy(i, bucket, name) }
+	return r, checkRouting(sn.idx, d, holder, w.nodeNames())
 }
 
 func (w *World) nodeNames() []string {
@@ -74,9 +87,10 @@ func (w *World) nodeNames() []string {
 // checkRouting: invariant 10, a client request is relayed at most once per
 // attempt (two attempts at most) and only by the node it entered at; and
 // invariant 11, a node executes an object request itself only if it is the
-// shard's lease holder (holder is its index; -1 when nobody holds the lease
-// after the request, e.g. a read of a shard with no lease).
-func checkRouting(entry int, d routeCounters, holder int, names []string) error {
+// shard's lease holder (holder(i) is the holder's index as node i sees it by
+// its own clock; -1 when nobody holds the lease after the request, e.g. a
+// read of a shard with no lease).
+func checkRouting(entry int, d routeCounters, holder func(i int) int, names []string) error {
 	var total uint64
 	for i, f := range d.forwards {
 		total += f
@@ -88,8 +102,8 @@ func checkRouting(entry int, d routeCounters, holder int, names []string) error 
 		return fmt.Errorf("invariant 10: one client request was relayed %d times (at most 2: first attempt and one retry after a 421)", total)
 	}
 	for i, o := range d.owned {
-		if o > 0 && holder != -1 && holder != i {
-			return fmt.Errorf("invariant 11: %s executed an object request as owner but the lease holder is %s", names[i], names[holder])
+		if h := holder(i); o > 0 && h != -1 && h != i {
+			return fmt.Errorf("invariant 11: %s executed an object request as owner but the lease holder is %s", names[i], names[h])
 		}
 	}
 	return nil

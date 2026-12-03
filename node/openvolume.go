@@ -215,6 +215,17 @@ func (ov *openVolume) commit(batch []*appendReq) error {
 		}
 		return err
 	}
+	// Ack gate (docs/handover.md §5): every replica has the batch, but an
+	// owner whose lease ran out by its own clock must not acknowledge it; a
+	// new owner may already have fenced the volume and written newer
+	// versions. The batch stays unacknowledged (the seal cuts it off).
+	if ov.sh != nil && !ov.sh.leaseValid(ov.now()) {
+		ov.sh.n.cnt.leaseExpiredAcks.Add(1)
+		for _, r := range batch {
+			r.resp <- appendResp{err: errLeaseExpired}
+		}
+		return errLeaseExpired
+	}
 	ov.acked = ov.reps[0].committed() // all replicas succeeded and agree
 	ov.lastWrite.Store(ov.now().UnixNano())
 	for i, r := range batch {
