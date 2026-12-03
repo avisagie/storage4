@@ -1,0 +1,172 @@
+# Handover and lease loss (`node/`, `catalogue/`, `sim/`), milestone 7d
+
+Status: **design, awaiting review (2026-12-03)**. Human gate: shard lease, handover, epoch and seal logic; the `Catalogue` contract (§7). Sources: design-notes §6, §9 ("Handover"), §16 (zombie-owner reads); `docs/replication.md` §4 (fencing), §7, §12–13; `docs/transport.md` §2 (owner rules); `docs/node.md` ("Seals that cannot complete"); `docs/sim.md`. Scope: **a shard whose owner died, lost its lease or stopped is written again by another node, quickly and without losing an acknowledged record.** Out of scope: early lease breaking on suspected death ("option 3", deferred), repair and erasure (8), reconcile/GC (7e).
+
+## 1. Invariants touched
+
+- **Only the lease holder opens or appends** (CLAUDE.md). Unchanged in the catalogue (`OpenVolume`, `BeginSeal`, `FinishSeal` stay lease-gated). New on the node: an owner **stops acknowledging** once its lease is no longer valid by its own clock (§5). It already could not open or seal; now it also cannot ack after the lease runs out.
+- **On handover, the previous owner's open volumes are sealed (epoch bump) before the new owner writes.** This is the invariant §4 must satisfy with fast takeover. Its wording needs a decision (question Q1). Proposal: the new owner writes **after the old volume is fenced and its epoch bumped**, and **before the seal finishes**. That is safe by the fencing argument (`docs/replication.md` §4). The wording becomes: "…the previous owner's open volumes are **fenced** (epoch bumped, every reachable replica closed or sealed, at least one) before the new owner writes, and sealed afterwards."
+- **Ack only after all replicas fsync.** Unchanged, and it is what makes the fence work: one fenced replica makes every later ack by the old owner impossible.
+- **Latest version = highest (volume number, seq).** Unchanged. The new owner's volume gets a higher volume number from the catalogue, so every version it writes is newer than anything in the old volume, acknowledged or not.
+- **Dedup against the latest only; exception when the latest is unreadable.** Unchanged. Fast takeover reaches this exception on purpose: until the old volume is indexed, a lookup that falls through to it is uncertain (`503` for reads and conditional PUTs, a counted duplicate for unconditional PUTs, `uncertain_writes`).
+- **A restarted owner never resumes an open volume.** Unchanged. New case: a restarted node finds that its leftover volume's shard is leased by another node. It leaves the volume to that holder (§6).
+
+Test layers: L1/component (`node/` cluster tests on `transport/mem`), contract (§7 only), **L3 for everything else** (§9).
+
+## 2. Today (end of 7c)
+
+- Rule 1: the lease holder owns the shard.
+- Rule 2: while the shard has an unsealed volume, the node in that volume's ID owns it.
+  - A dead owner therefore makes the shard `503` (`errOwnerUnreachable`) until it comes back.
+  - Test: `TestDeadOwnerWithOpenVolumeIsUnavailableUntilItReturns`.
+- Rule 3: a shard with neither a lease nor an unsealed volume goes to the allocation policy (PUT) or stays on the local node (read).
+- `recoverLeftoversLocked` already seals every unsealed volume of the shard under the caller's lease, whoever wrote it.
+  - Replicas are found through `diskHost`; the seal is at the minimum over the replicas that answer.
+  - Unreachable replicas are marked `failed` when another replica sealed.
+  - If none answers, recovery is deferred and retried by tick.
+  - So a takeover is mostly a routing change plus making this path fast.
+- Lease loss on the owner (`dropLeaseLocked`) abandons the open volume. It is noticed only when a renewal fails (tick, or `acquireLocked` on the next request). Between the lease expiring and that moment, the owner keeps acknowledging and keeps answering reads as owner.
+
+## 3. Takeover trigger: rule 2 for dead owners
+
+Rule 2 becomes: while the shard has an unsealed volume, the node in its ID owns the shard **if that node is live** (`LiveNodes`, i.e. heartbeat within `NodeTTL`). If it is not live and nobody holds the lease, the shard is **free**:
+
+- **PUT and GET both go to rule 3** (the allocation policy) and are not cached.
+  - GET is included because otherwise a shard that only receives reads would keep its unindexed volume forever and answer `503` forever.
+  - Today a free shard's GET stays local and takes no lease. A free shard *with an unsealed volume* is the one case where a read takes the lease (`leaseOnly`): the read then triggers recovery.
+- The chosen node takes the lease with `AcquireShard`, which succeeds only after the old lease expired, so it waits at most `LeaseTTL` after the owner's last renewal.
+  - It then fences (§4) and recovers the dead owner's volumes.
+- A **live** owner without the lease keeps the shard, as today: it is retrying a deferred recovery or about to take the lease again.
+- A live owner whose lease another node now holds is covered by rule 1 (the holder wins).
+
+Without fast takeover (§4), the first request after takeover waits for the full seal: a scan of each replica, up to the open-volume size cap (1 GiB).
+
+## 4. Fast takeover: write before the old volume is indexed (option 2)
+
+Taking the lease on a shard with unsealed volumes of **another** node runs in two phases.
+
+**Phase A, under the lease and the shard lock (cheap, no scan):**
+
+1. `BeginSeal(lease, vol)` bumps the epoch and marks the volume `sealing`. A stale lease fails here, as today.
+2. **Fence.** Send `close` to every replica: the existing verb, or the local hosted registry for a replica on this node.
+   - A closed replica refuses every later `append` (`409`: unknown to its host).
+   - The old owner cannot re-create it, because `create` on an existing file fails (`volume.Create` → `disk.ErrExist`).
+   - A host restart forgets it as well. So the fence is durable.
+   - Success means at least one replica confirmed. Unreachable replicas are left alone, as in recovery: they can take old-owner bytes that can never be acknowledged.
+3. The volume stays in `sh.unknown` (lookups that reach it are uncertain), and recovery is queued for phase B.
+4. The request goes on: open a new volume (higher volume number) and write.
+
+If no replica confirms the fence, phase A fails: the request answers `503` and the shard is deferred (`deferRecovery`). The shard writes nothing until a replica is fenced.
+
+**Phase B, from tick (and in `Stop`), not under a request:** the existing `recoverVolume` for each queued volume.
+- No catalogue change is needed: `BeginSeal` is repeatable (each call bumps again) and accepts a volume in `sealing`. Phase B's own `BeginSeal` just bumps once more.
+- It seals at the minimum length over the replicas that answer, builds the indexes, `FinishSeal`s, and refreshes. The volume leaves `unknown`, and lookups of its names are certain again.
+- Phase B runs **outside** the shard lock. Otherwise `writable()` would wait for the scan and the gain would be lost.
+  - It copies the lease and calls `recoverVolume`. Every catalogue call there is lease-gated, so if the lease is lost mid-scan, `FinishSeal` fails with `ErrLeaseLost` and the next holder repeats phase B.
+  - It then takes the lock only to refresh.
+  - At most one phase B per volume runs at a time (a per-node set).
+
+Ordering argument:
+- Every acknowledged record of the old volume is on all its replicas (all-replica ack), so it is on every replica phase B seals and lies within the minimum.
+- After the fence, the old owner can complete no ack, because every append needs every replica and at least one refuses.
+- Records written by the old owner after the fence on unfenced replicas were never acknowledged. They are cut off by the minimum, or the replica is marked `failed`.
+- Every record of the new owner has a higher volume number, so ordering by (volume number, seq) is never wrong, whatever phase B later finds.
+
+The cost, accepted when option 2 was chosen:
+- Until phase B finishes, reads of names that are not in the new volume answer `503`.
+- An unconditional PUT of such a name stores a duplicate (counted in `uncertain_writes`).
+- A conditional PUT answers `503`.
+
+Phase B takes seconds per GiB.
+
+**Not done:** reading the old volume's names before it is indexed (a new owner could ask the replicas, `docs/replication.md` §12 "later optimisation").
+
+## 5. The old owner: no ack, no owner reads after the lease runs out
+
+- The node keeps an atomic `leaseUntil` per shard: the local clock value taken **before** the successful `AcquireShard`/`RenewShard` call, plus `LeaseTTL − margin`.
+- **Ack gate.** The committer checks `now < leaseUntil` after the replicas fsynced and before acknowledging a batch.
+  - Past it, the batch fails (`503`, an indeterminate outcome for the client: the bytes may be on all replicas) and the volume is abandoned (`dropLeaseLocked`).
+  - Abandoning a volume this way does not seal it. The next lease holder does, through §3/§4 or the node itself after reacquiring.
+- **Owner reads.** `holdsLease` (the routing fast path that serves reads and dedup from the in-memory name map) requires `now < leaseUntil`. Past it, the shard re-resolves through the catalogue like any non-holder.
+- **Margin.** Proposed: `LeaseTTL/3` (Q2). Renewal runs every `LeaseTTL/3`, so the gate closes after two missed renewals. The catalogue judges expiry with the acquiring node's clock, so the margin also covers clock-rate differences between nodes.
+  - Safety does not depend on it: a zombie owner that is still running cannot ack once fenced.
+  - It bounds only **zombie reads**: stale answers from a paused or partitioned old owner after another node wrote a newer version (design-notes §16 open item, closed by this). Clocks running at very different rates can still produce a stale read; documented, not prevented.
+- **Fenced append.** The old owner hits a refused append (`409`) and takes the seal-on-failure path: `BeginSeal` → `ErrLeaseLost` → abandon. It does not retry, does not loop, and does not open a new volume. The request answers `503`; the forwarder's retry re-resolves to the new owner.
+
+## 6. Restart, stop and refresh
+
+- **Restart with a taken shard.** `recoverAll` acquires the lease of each shard with a leftover. If another node holds it (`ErrLeaseHeld`), that holder recovers the volume (§4).
+  - The restarted node skips the shard; it no longer fails `Start` there.
+  - It does not defer the shard either: it is no longer its owner.
+- **Clean `Stop` (option 4).**
+  - `Stop` already seals and releases every lease before `Goodbye`.
+  - New: from the moment `Stop` begins, a forwarded request answers `421` (not `503`). The forwarder re-resolves once with a fresh catalogue read and does not cache the stopping node.
+  - The shard is free at once (lease released, volumes sealed), so a deploy costs at most one extra hop per request and no `LeaseTTL` wait.
+- **Volume-list refresh.** A leased shard refreshes its cached volume list from tick every `LeaseTTL`.
+  - Today it reads the list only at lease acquisition, so replica states set by others (a host marking `lost`, later `erase_stale`, milestone 8) were never seen.
+  - Non-holders keep refreshing on every lookup (7c).
+
+## 7. Node-level lease liveness and a shorter TTL (option 1) — separate gate
+
+- **Proposal.** `Heartbeat` extends the expiry of every unexpired shard lease held by the beating node instance, in the same transaction as the beat, by `LeaseTTL`.
+  - Per-shard `RenewShard` stays: as the fallback, and to notice `ErrLeaseLost`.
+  - Default `LeaseTTL` drops from 30 s to **10 s** and `NodeTTL` to match; the heartbeat runs every `LeaseTTL/3`.
+  - Catalogue writes per node stay at one beat per period, instead of one renewal per leased shard.
+  - Owner death costs about `NodeTTL` (≈ 10 s) of `503`s for its shards, then phase A.
+- **Contract change.**
+  - `Heartbeat` needs the TTL (a `NodeBeat` field or an `Options` value).
+  - New contract test `HeartbeatRenewsLeases`, in mem and sqlcat.
+  - No schema change: the lease rows already hold the holder node and expiry.
+- **Risk.** One slow heartbeat (GC pause, catalogue hiccup) drops all of a node's shards at once instead of one at a time. With the §4 fence that costs availability only, not safety.
+- **Ask.** Done last in 7d, only if approved (Q3). Without it, everything else stands with the current 30 s TTL.
+
+## 8. What this does not change
+
+- Lease generation and fencing tokens.
+- `OpenVolume`, `BeginSeal`/`FinishSeal`.
+- Replica verbs: `close` already exists.
+- Placement and the on-disk format.
+- The HTTP API: the `503` and `421` cases already exist. `docs/api.md` needs no change; the `503`-during-handover sentence in design-notes §9 stands.
+
+## 9. Simulator (written first, step 1)
+
+- **Delayed delivery** in `transport/mem`.
+  - `Inject` gains `Delay`: a request or its response is parked and released later, by a sim step, in a seeded order.
+  - The node sees a timeout or a late answer, which covers the slow-replica row of `docs/replication.md` §9.
+  - Determinism: parked messages are released only by sim steps, never by wall time.
+- **Per-node clock offsets.**
+  - Each sim node gets an offset view of the shared `clock.Fake`.
+  - `mem.Catalogue` gains a per-handle clock (`c.WithClock(clk)`, same state), so lease expiry is judged by the caller's clock, as with `sqlcat` in production.
+  - Offsets are seeded and bounded (below the margin, plus a rare event above it, which only checks that safety holds).
+- **Kill between receive and answer.** An `OnDeliver` hook kills the owner after it served a forwarded PUT and before the response is delivered. The oracle records the write as unknown.
+- **Race steps** for overlapping first writes (two nodes allocating one new shard) and a PUT racing a takeover. They are marked `racy` (`docs/sim.md`).
+- **Frozen owner.** A node stops ticking (its maintain loop is parked) while its requests still run, so its lease expires without it noticing. This is the zombie case §5 has to cover.
+- **New checks:**
+  - **No ack outside the lease**: the node counts acks attempted past `leaseUntil` in `DebugState`; it must stay zero for acked writes. Invariant 12.
+  - **Takeover liveness**: at SETTLE, dead nodes may stay dead. Every shard the workload touched afterwards has no unsealed volume of a dead node (`checkSettled` extended). Invariant 13.
+  - Invariants 1–11 are unchanged. In particular, "unleased volumes do not grow" now also covers a fenced volume of a frozen owner.
+- Every fix found by the sim gets a targeted test that fails without it, as in 7c.
+
+## 10. Order of work
+
+1. Sim infrastructure: delay, per-node clocks, the per-handle catalogue clock, the kill-between event, race steps, and the frozen-owner event. No node change; the takeover-liveness check lands with step 2.
+2. Synchronous takeover: the rule 2 change (§3), `recoverAll` skipping taken shards (§6). `TestDeadOwnerWithOpenVolumeIsUnavailableUntilItReturns` is replaced by `TestDeadOwnerShardIsTakenOver`, because its premise changes by design.
+3. Fast takeover, phases A and B (§4).
+4. Lease-validity ack gate and owner reads (§5).
+5. Clean-`Stop` `421` and the volume-list refresh (§6).
+6. Option 1 (§7), if approved.
+
+Each step: tests in the same change, `make check`, a 4000-seed sweep, an `mvp-plan.md` update, and a commit.
+
+## 11. Open questions for you
+
+- **Q1. Invariant wording.**
+  - Agree that "sealed before the new owner writes" becomes "fenced (epoch bumped, at least one replica closed or sealed) before the new owner writes, sealed afterwards" (§1, §4)?
+  - This is the CLAUDE.md handover invariant, so it is your call.
+- **Q2. Margin** for the ack gate and owner reads: `LeaseTTL/3` (two missed renewals)? Smaller gives more availability during a catalogue hiccup; larger gives fewer zombie reads.
+- **Q3. Option 1** (§7): go ahead in 7d, with `LeaseTTL` = 10 s and `NodeTTL` = 10 s? Or keep 30 s / per-shard renewal and revisit after the milestone-10 load numbers?
+- **Q4. Fence by `close` or by `seal`.**
+  - `close` is cheap and needs no committed length.
+  - `seal` of one replica would also leave it immutable on disk, but needs a length, which phase A does not have without a scan.
+  - Recommendation: `close` in phase A, `seal` in phase B.
+- **Q5. Reads trigger takeover** (§3): a GET to a free shard with a dead owner's unsealed volume takes the lease. The alternative is a background sweep, which needs a new catalogue query ("unsealed volumes of dead nodes"). Recommendation: request-triggered now; the sweep goes with 7e reconcile.

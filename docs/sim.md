@@ -107,7 +107,7 @@ One run is a few hundred steps, no real sleeping, in-memory everything: target ~
 - **7a** (this doc): sim skeleton against the existing single-node `node` with N nodes sharing a catalogue: world, quiescence, oracle, invariants 1–7 as far as they apply, crash/restart, disk faults, catalogue outage, lease expiry. Negative tests per invariant. No change to production code except `DebugState`.
 - **7b** `transport` + forwarding (design note, then code).
 - **7c** remote replicas, all-replica fsync across nodes, placement (power of two choices), seal-on-failure across nodes. Gated review: seal/epoch.
-- **7d** lease loss with an open volume, handover, shard volume-list refresh. Gated review: leases, handover, epochs.
+- **7d** lease loss with an open volume, handover, shard volume-list refresh. Gated review: leases, handover, epochs. Design: `docs/handover.md` (§9 lists the sim additions).
 - **7e** reconcile/GC. Gated review: GC deletion.
 
 Each of 7b–7e extends the sim with its fault events before the production code lands.
