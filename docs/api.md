@@ -41,6 +41,7 @@ Request headers (all optional):
 
 Behaviour:
 - Compared **only with the latest version**: if the new file's SHA-256 **and** its metadata bytes both equal the latest version's (absent and empty metadata are the same), nothing is stored and the response is `200`; otherwise a new version is stored and the response is `201`. Identical content with different metadata therefore stores a new version (the file must be sent again; there is no metadata-only update). Content or metadata flipping A → B → A stores A again.
+- If the node cannot read the latest version (a volume is unreadable or not yet recovered), an unconditional `PUT` stores a new version without comparing (`201`); the stored version becomes the latest. A conditional `PUT` answers `503` + `Retry-After` in that state. (Added 2026-12-03, human decision.)
 - Conditions are evaluated against the latest version before the dedup comparison.
 - The response is sent only after the version is durable on **all** replicas.
 - Success responses carry `ETag: "<hex sha-256>"` and `Repr-Digest: sha-256=:<base64>:`, with an empty body.
@@ -85,7 +86,7 @@ Error responses have a short plain-text body (`text/plain`, one line, no names, 
 | `412` | `If-None-Match` / `If-Match` condition failed |
 | `413` | file > 100 MiB or metadata > 16 KiB |
 | `415` | unsupported request content type |
-| `503` + `Retry-After` | node memory budget full, shard in handover, catalogue unavailable for writes, or no healthy replica set |
+| `503` + `Retry-After` | node memory budget full, shard in handover, catalogue unavailable for writes, no healthy replica set, or latest version unreadable (conditional writes, reads) |
 | `500` | internal error; nothing is promised about the write |
 
 ## 4. Semantics clients must know
