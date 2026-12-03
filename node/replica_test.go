@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"testing"
+	"time"
 
 	"storage4/catalogue"
 	"storage4/disk"
@@ -231,5 +232,61 @@ func TestRemoteAppendFsyncFailure(t *testing.T) {
 	seal, err := r.sealFile("bk", r.vol, acked, 2, func() uint32 { return 1 })
 	if err != nil || seal.RecordCount != 1 || int64(seal.CommittedLength) != acked {
 		t.Fatalf("seal at the acknowledged length: %+v %v", seal, err)
+	}
+}
+
+// A volume whose creation failed while every replica was unreachable stays
+// unsealed under the owner's lease. Once the network heals, tick must recover
+// it without waiting for the lease to move (sim seed 5).
+func TestFailedCreateIsRecoveredByTickUnderTheLease(t *testing.T) {
+	c := newCluster(t, 3)
+	o := 0
+	c.nodes[o].d.OwnerPolicy = fixedOwner{c.ids[o]}
+	// The owner cannot reach the other nodes, and its own disks refuse the
+	// bucket's files, so no replica of the new volume can be created or read.
+	c.net.Cut(c.ids[o], c.ids[1])
+	c.net.Cut(c.ids[o], c.ids[2])
+	for _, f := range c.flts[o] {
+		f.SetInjector(func(op disk.Op) disk.Decision {
+			if op.Kind == disk.OpOpen && len(op.Path) > 3 && op.Path[:3] == "bk/" {
+				return disk.Decision{Err: disk.ErrIO}
+			}
+			return disk.Decision{}
+		})
+	}
+	if code, _ := c.do(o, "PUT", "/b/bk/dir/a", []byte("x")); code != 503 {
+		t.Fatalf("put with no reachable replica: %d", code)
+	}
+	unsealed := func() int {
+		b, _ := c.cat.GetBucket(context.Background(), "bk")
+		k := 0
+		for s := range b.Shards {
+			vs, _ := c.cat.ListShardVolumes(context.Background(), "bk", s)
+			for _, v := range vs {
+				if v.State != catalogue.VolumeSealed {
+					k++
+				}
+			}
+		}
+		return k
+	}
+	if unsealed() == 0 {
+		t.Fatal("expected the failed volume to be left unsealed")
+	}
+	if d := c.nodes[o].DebugState().DeferredShards; len(d) != 1 {
+		t.Fatalf("deferred = %v", d)
+	}
+	c.net.Heal()
+	for _, f := range c.flts[o] {
+		f.SetInjector(nil)
+	}
+	// Only time passes: no request, so no lease acquisition triggers recovery.
+	for range 3 {
+		eventually(t, "maintenance loops waiting", func() bool { return c.clk.Waiters() >= 3 })
+		c.clk.Advance(10 * time.Second)
+	}
+	eventually(t, "the failed volume to be recovered", func() bool { return unsealed() == 0 })
+	if code, _ := c.do(o, "PUT", "/b/bk/dir/a", []byte("x")); code != 201 {
+		t.Fatalf("put after recovery: %d", code)
 	}
 }

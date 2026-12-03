@@ -206,6 +206,7 @@ type World struct {
 	sealedLen  map[catalogue.VolumeID]int64
 
 	logs          logSink
+	lastUncertain bool // the last request's owner could not read the latest version
 	stepNo        int
 	unleased      map[uint64]int64 // open volumes seen without a lease, with their committed length
 	sealedChecked map[catalogue.VolumeID]int

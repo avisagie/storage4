@@ -23,6 +23,9 @@ type DebugState struct {
 	// Forwards counts requests this node relayed to a peer; OwnerRequests
 	// counts object requests it executed itself (as the shard owner).
 	Forwards, OwnerRequests uint64
+	// UncertainWrites counts PUTs that could not read the latest version and
+	// stored without dedup (degraded state; design-notes §14, invariant 3).
+	UncertainWrites uint64
 	// DeferredShards are "bucket/shard" keys whose leftover volumes could
 	// not be recovered at Start (replicas unreachable); tick retries them.
 	DeferredShards []string
@@ -30,7 +33,7 @@ type DebugState struct {
 
 // DebugState returns the snapshot.
 func (n *Node) DebugState() DebugState {
-	st := DebugState{NodeID: uint16(n.nodeID), Forwards: n.cnt.forwards.Load(), OwnerRequests: n.cnt.ownerRequests.Load()}
+	st := DebugState{NodeID: uint16(n.nodeID), Forwards: n.cnt.forwards.Load(), OwnerRequests: n.cnt.ownerRequests.Load(), UncertainWrites: n.cnt.uncertainWrites.Load()}
 	for _, ov := range n.openVolumes() {
 		dv := DebugVolume{ID: ov.id, Bucket: ov.vol.Bucket, Shard: ov.vol.Shard, Number: ov.vol.VolumeNumber}
 		for _, r := range ov.reps {

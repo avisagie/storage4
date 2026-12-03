@@ -284,3 +284,36 @@ func describeDiff(a, b []byte) string {
 	}
 	return fmt.Sprintf("lengths %d and %d, first difference at offset %d", len(a), len(b), i)
 }
+
+// checkSettled: after faults stop, every unsealed volume is an open volume of
+// a live node (its owner is writing it); leftovers were recovered.
+func (w *World) checkSettled() error {
+	ctx := context.Background()
+	open := map[uint64]bool{}
+	for _, sn := range w.nodes {
+		if sn.n == nil {
+			continue
+		}
+		for _, v := range sn.n.DebugState().OpenVolumes {
+			open[v.ID] = true
+		}
+	}
+	for _, b := range w.buckets {
+		bk, err := w.cat.GetBucket(ctx, b)
+		if err != nil {
+			continue
+		}
+		for s := range bk.Shards {
+			vols, err := w.cat.ListShardVolumes(ctx, b, s)
+			if err != nil {
+				return err
+			}
+			for _, v := range vols {
+				if v.State != catalogue.VolumeSealed && !open[uint64(v.ID)] {
+					return fmt.Errorf("liveness: volume %016x of %s/%d is still %s after the faults stopped", uint64(v.ID), b, s, v.State)
+				}
+			}
+		}
+	}
+	return nil
+}

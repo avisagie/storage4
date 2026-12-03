@@ -69,6 +69,9 @@ type shard struct {
 	// visible to lookups through the in-memory name map until the seal is
 	// retried (tick) or recovered (next lease acquisition). Reads only.
 	pending []*openVolume
+	// unknown: volume numbers of unsealed volumes without a name map here
+	// (see refreshLocked); lookups that reach one are uncertain.
+	unknown []int64
 }
 
 // loadLocked reads the shard's volumes once.
@@ -101,6 +104,24 @@ func (sh *shard) refreshLocked(ctx context.Context) error {
 		}
 	}
 	sh.pending = keep
+	// Unsealed volumes this node has no name map for: a leftover whose
+	// recovery was deferred, or another node's open volume seen by a node
+	// that serves the shard without its lease. Nobody here can say what they
+	// hold, so a lookup that reaches one is uncertain (an older version must
+	// never stand in for the latest).
+	ours := map[catalogue.VolumeID]bool{}
+	if sh.open != nil {
+		ours[sh.open.vol.ID] = true
+	}
+	for _, p := range sh.pending {
+		ours[p.vol.ID] = true
+	}
+	sh.unknown = sh.unknown[:0]
+	for _, v := range vols {
+		if v.State != catalogue.VolumeSealed && !ours[v.ID] {
+			sh.unknown = append(sh.unknown, v.VolumeNumber)
+		}
+	}
 	sh.loaded = true
 	return nil
 }
@@ -165,8 +186,12 @@ func (sh *shard) recoverLeftoversLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	pending := map[catalogue.VolumeID]bool{}
+	for _, p := range sh.pending {
+		pending[p.vol.ID] = true // retried by retryPendingLocked from its acked length
+	}
 	for _, v := range vols {
-		if v.State == catalogue.VolumeSealed || (sh.open != nil && sh.open.vol.ID == v.ID) {
+		if v.State == catalogue.VolumeSealed || (sh.open != nil && sh.open.vol.ID == v.ID) || pending[v.ID] {
 			continue
 		}
 		if err := sh.n.recoverVolume(ctx, sh.lease, v); err != nil {
@@ -261,6 +286,11 @@ func (sh *shard) openNewLocked(ctx context.Context) (*openVolume, error) {
 		}
 		// The volume is registered but unusable: seal what exists and move on.
 		if err := n.recoverVolume(ctx, sh.lease, vol); err != nil {
+			// Not sealable now (e.g. a replica host unreachable): tick retries
+			// it under the lease (retryDeferred), so the shard does not stay
+			// degraded until the lease happens to move (sim seed 5).
+			n.deferRecovery(shardKey{sh.bucket, sh.idx})
+			_ = sh.refreshLocked(ctx)
 			return nil, fmt.Errorf("%w (and recovery: %w)", createErr, err)
 		}
 		n.d.Alarms.Raise(AlarmReplicaUnavailable, Critical, "creating a volume replica failed")
@@ -537,14 +567,16 @@ func (sh *shard) lookupExcluding(ctx context.Context, name string, excl exclusio
 	ov := sh.open
 	pend := append([]*openVolume(nil), sh.pending...)
 	sealed := append([]catalogue.Volume(nil), sh.sealed...)
+	unknown := append([]int64(nil), sh.unknown...)
 	sh.mu.Unlock()
 
 	// Newest volume first by volume number: the open volume, pending (unsealed)
 	// ones and sealed ones, so a version in a newer volume always wins.
 	type cand struct {
-		vn     int64
-		ov     *openVolume
-		sealed *catalogue.Volume
+		vn      int64
+		ov      *openVolume
+		sealed  *catalogue.Volume
+		unknown bool
 	}
 	cands := make([]cand, 0, 1+len(pend)+len(sealed))
 	if ov != nil {
@@ -556,9 +588,17 @@ func (sh *shard) lookupExcluding(ctx context.Context, name string, excl exclusio
 	for i := range sealed {
 		cands = append(cands, cand{vn: sealed[i].VolumeNumber, sealed: &sealed[i]})
 	}
+	for _, vn := range unknown {
+		cands = append(cands, cand{vn: vn, unknown: true})
+	}
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].vn > cands[j].vn })
 
 	for _, c := range cands {
+		if c.unknown {
+			// Newer than anything found so far, and nobody here can read it.
+			sh.unreadable()
+			return nil, true, nil
+		}
 		if c.ov != nil {
 			e, ok := c.ov.omap.Get(name)
 			if !ok {

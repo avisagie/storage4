@@ -310,11 +310,20 @@ func (n *Node) recoverAll(ctx context.Context) error {
 			err = sh.releaseLocked(ctx)
 		}
 		sh.mu.Unlock()
-		if errors.Is(err, errReplicasUnreachable) {
-			// Peers holding the replicas are down: do not fail the start.
-			// The volume stays unsealed (never resumed); the shard keeps
-			// routing here (rule 2) and tick retries the recovery.
-			n.d.Logger.Warn("volume recovery deferred: replicas unreachable")
+		if errors.Is(err, errReplicasUnreachable) || errors.Is(err, errNoReplicaSealed) {
+			// No replica of a leftover volume could be reached, or none could
+			// be sealed: do not fail the whole node for one volume (decided
+			// 2026-12-03). The volume stays unsealed and is never resumed or
+			// recorded empty; its shard keeps routing here (rule 2), lookups
+			// that could reach it answer 503, the alarm stays raised, and tick
+			// retries the recovery. The lease taken for the attempt is given
+			// back.
+			n.d.Logger.Warn("volume recovery deferred", "err", err.Error())
+			sh.mu.Lock()
+			if sh.leased && sh.open == nil && len(sh.pending) == 0 {
+				_ = sh.releaseLocked(ctx)
+			}
+			sh.mu.Unlock()
 			n.deferRecovery(k)
 			continue
 		}
@@ -845,7 +854,9 @@ func (n *Node) retryDeferred(ctx context.Context) {
 			sh := n.shardOf(b, k.shard)
 			sh.mu.Lock()
 			if sh.leased {
-				done = true // the holder recovered leftovers when it acquired the lease
+				// We hold the lease (a create failed under it): recover the
+				// leftovers again now.
+				done = sh.recoverLeftoversLocked(ctx) == nil
 			} else if err = sh.acquireLocked(ctx); err == nil {
 				done = true
 			}

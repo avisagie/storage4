@@ -57,3 +57,11 @@ func TestSameSeedSameTrace(t *testing.T) {
 		t.Fatalf("seed 42 is not reproducible: %016x vs %016x", a, b)
 	}
 }
+
+// Seed 5 (2026-12-03): a volume whose creation failed while a replica host was
+// partitioned stayed unsealed under the owner's lease; every lookup in its
+// shard was uncertain until the lease moved. Fixed by retrying leftover
+// recovery under the lease from tick.
+func TestRegressionSeed5StuckFailedCreate(t *testing.T) {
+	runSeed(t, Config{Seed: 5})
+}

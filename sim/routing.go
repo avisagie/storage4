@@ -31,14 +31,14 @@ func (w *World) ownerOf(bucket, name string) int {
 	return -1
 }
 
-type routeCounters struct{ forwards, owned []uint64 }
+type routeCounters struct{ forwards, owned, uncertain []uint64 }
 
 func (w *World) routeSnapshot() routeCounters {
-	rc := routeCounters{make([]uint64, len(w.nodes)), make([]uint64, len(w.nodes))}
+	rc := routeCounters{make([]uint64, len(w.nodes)), make([]uint64, len(w.nodes)), make([]uint64, len(w.nodes))}
 	for i, sn := range w.nodes {
 		if sn.n != nil {
 			st := sn.n.DebugState()
-			rc.forwards[i], rc.owned[i] = st.Forwards, st.OwnerRequests
+			rc.forwards[i], rc.owned[i], rc.uncertain[i] = st.Forwards, st.OwnerRequests, st.UncertainWrites
 		}
 	}
 	return rc
@@ -50,10 +50,15 @@ func (w *World) routed(sn *simNode, method, bucket, name string, body []byte) (r
 	before := w.routeSnapshot()
 	r := w.call(sn, method, bucket, name, body)
 	after := w.routeSnapshot()
-	d := routeCounters{make([]uint64, len(w.nodes)), make([]uint64, len(w.nodes))}
+	d := routeCounters{make([]uint64, len(w.nodes)), make([]uint64, len(w.nodes)), make([]uint64, len(w.nodes))}
+	w.lastUncertain = false
 	for i := range w.nodes {
 		d.forwards[i] = after.forwards[i] - before.forwards[i]
 		d.owned[i] = after.owned[i] - before.owned[i]
+		d.uncertain[i] = after.uncertain[i] - before.uncertain[i]
+		if d.uncertain[i] > 0 {
+			w.lastUncertain = true
+		}
 	}
 	return r, checkRouting(sn.idx, d, w.ownerOf(bucket, name), w.nodeNames())
 }

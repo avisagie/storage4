@@ -565,7 +565,7 @@ cmd/store/  wiring only
 **Simulation invariants (write first):**
 - Every acknowledged `PUT` stays readable by name while at least one replica survives, until a newer version or an erase.
 - `GET` by name always returns the latest acknowledged version (highest volume number, seq).
-- A `PUT` with content identical to the latest version never stores anything.
+- A `PUT` with content identical to the latest version never stores anything, unless the owner could not read the latest version (degraded: an unreadable or unrecovered volume makes the lookup uncertain); then an unconditional `PUT` may store a duplicate, never a different ordering, and a conditional one answers `503` (amended 2026-12-03, human decision; `docs/node.md`, unreadable volumes).
 - At most one node holds a (bucket, shard) lease, and only it appends to that shard's volumes.
 - No volume ever has two active writers; no seq reused within a volume.
 - A restarted node never appends to a volume it had open before the restart (it seals it and opens a new one).

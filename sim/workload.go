@@ -69,6 +69,9 @@ func (w *World) put(bucket, name string, body []byte) error {
 	identicalToLatest := certainBefore && *m.latest == h
 	r, rerr := w.routed(sn, http.MethodPut, bucket, name, body)
 	w.note("PUT %s/%s node=%s len=%d -> %d", bucket, name, sn.name, len(body), r.code)
+	if w.lastUncertain {
+		w.note("  owner could not read the latest version: stored without dedup")
+	}
 	if rerr != nil {
 		return rerr
 	}
@@ -78,7 +81,11 @@ func (w *World) put(bucket, name string, body []byte) error {
 func (w *World) applyPut(m *nameModel, h sha, identicalToLatest bool, code int) error {
 	switch code {
 	case http.StatusCreated:
-		if identicalToLatest {
+		// Invariant 3 (amended 2026-12-03): an identical PUT stores nothing,
+		// unless the owner could not read the latest version (degraded); then
+		// it may store a duplicate. The exception is taken only when the owner
+		// reports it, and is recorded in the trace.
+		if identicalToLatest && !w.lastUncertain {
 			return fmt.Errorf("invariant 3: PUT identical to the latest version answered 201 (stored a duplicate)")
 		}
 		m.latest, m.unknown = &h, map[sha]bool{}
@@ -391,6 +398,21 @@ func (w *World) Run() error {
 	w.full = true
 	defer func() { w.full = false }()
 	if err := w.CheckAll(); err != nil {
+		return fail(err)
+	}
+	// Liveness: once the network and the catalogue are healthy and time
+	// passes, no volume stays unsealed unless its owner is writing it
+	// (stuck leftovers kept a shard degraded forever, seed 5).
+	w.net.Heal()
+	w.outage.Store(false)
+	for _, sn := range w.nodes {
+		for _, f := range sn.flts {
+			f.SetInjector(nil)
+		}
+	}
+	w.note("SETTLE")
+	w.advance(nodeTTL)
+	if err := w.checkSettled(); err != nil {
 		return fail(err)
 	}
 	return nil

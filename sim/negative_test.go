@@ -184,8 +184,16 @@ func TestOracleFires(t *testing.T) {
 	m := w.nm("bk0", "dir/f0")
 	good := *m.latest
 
-	// Invariant 3: 201 for content identical to the latest.
+	// Invariant 3: 201 for content identical to the latest, with the owner
+	// able to read it. (When the owner reports it could not, the amended
+	// invariant allows the duplicate.)
+	w.lastUncertain = false
 	wantErr(t, w.applyPut(m, good, true, http.StatusCreated), "invariant 3")
+	w.lastUncertain = true
+	if err := w.applyPut(m, good, true, http.StatusCreated); err != nil {
+		t.Fatalf("a degraded owner may store a duplicate: %v", err)
+	}
+	w.lastUncertain = false
 	// 200 for content that is not the latest.
 	other := sha256.Sum256([]byte("other"))
 	wantErr(t, w.applyPut(m, other, false, http.StatusOK), "invariant 3")
@@ -204,7 +212,7 @@ func TestOracleFires(t *testing.T) {
 
 func TestRoutingChecksFire(t *testing.T) {
 	names := []string{"a", "b", "c"}
-	mk := func() routeCounters { return routeCounters{make([]uint64, 3), make([]uint64, 3)} }
+	mk := func() routeCounters { return routeCounters{make([]uint64, 3), make([]uint64, 3), make([]uint64, 3)} }
 
 	ok := mk()
 	ok.forwards[0], ok.owned[1] = 1, 1

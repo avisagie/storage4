@@ -371,3 +371,53 @@ func testPendingSealAlreadySealedByCatalogue(t *testing.T) {
 func TestPendingSealAlreadySealedByCatalogue(t *testing.T) {
 	eachBackend(t, testPendingSealAlreadySealedByCatalogue)
 }
+
+// volSyncFault fails every fsync of a volume file while on is set.
+type volSyncFault struct{ on atomic.Bool }
+
+func (f *volSyncFault) wrap(_ int, m *disk.Mem) disk.FS {
+	return disk.NewFaulty(m, func() {}, func(op disk.Op) disk.Decision {
+		if op.Kind == disk.OpSync && f.on.Load() && len(op.Path) > 4 && op.Path[len(op.Path)-4:] == ".vol" {
+			return disk.Decision{Err: disk.ErrIO}
+		}
+		return disk.Decision{}
+	})
+}
+
+// A leftover volume that is readable but cannot be sealed at Start does not
+// stop the node (decided 2026-12-03): Start succeeds, the volume is not
+// recorded as empty, reads that could reach it answer 503 rather than an
+// older version, and tick finishes the recovery once the disks work again.
+func TestUnsealableLeftoverDefersInsteadOfFailingStart(t *testing.T) {
+	eachBackend(t, func(t *testing.T) {
+		var vf volSyncFault
+		r, fc := newSealRig(t, vf.wrap)
+		r.want(r.put("/b/c/f0", sealPayload(0)), 201)
+		// The previous run ends without sealing (catalogue unreachable during
+		// Stop): the volume is left open in the catalogue.
+		fc.failBegin.Store(true)
+		_ = r.n.Stop(context.Background())
+		r.srv.Close()
+		r.n = nil
+		fc.failBegin.Store(false)
+
+		vf.on.Store(true) // every seal write fails during the next Start
+		r.start()
+		st := r.n.DebugState()
+		if len(st.DeferredShards) != 1 || st.DeferredShards[0] != "c/0" {
+			t.Fatalf("deferred = %v", st.DeferredShards)
+		}
+		if r.sealedCount(t) != 0 {
+			t.Fatal("the unsealable volume was recorded as sealed")
+		}
+		if !r.alarmActive(AlarmReplicaUnavailable) {
+			t.Fatal("no alarm for the unsealable volume")
+		}
+		r.want(r.do("GET", "/b/c/f0", nil), 503) // never an older answer (here: 404)
+
+		vf.on.Store(false)
+		r.ticks(t, 2)
+		eventually(t, "deferred recovery to complete", func() bool { return len(r.n.DebugState().DeferredShards) == 0 })
+		r.wantAllReadable(t, []int{0})
+	})
+}

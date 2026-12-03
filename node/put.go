@@ -50,6 +50,9 @@ func (n *Node) put(ctx context.Context, b catalogue.Bucket, name string, r putRe
 		return false, err
 	}
 	f, uncertain, err := sh.lookup(ctx, name)
+	if uncertain {
+		n.cnt.uncertainWrites.Add(1)
+	}
 	exists := err == nil && !uncertain
 	switch {
 	case err == nil:
