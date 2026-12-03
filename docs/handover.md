@@ -1,6 +1,6 @@
 # Handover and lease loss (`node/`, `catalogue/`, `sim/`), milestone 7d
 
-Status: **design, awaiting review (2026-12-03)**. Human gate: shard lease, handover, epoch and seal logic; the `Catalogue` contract (§7). Sources: design-notes §6, §9 ("Handover"), §16 (zombie-owner reads); `docs/replication.md` §4 (fencing), §7, §12–13; `docs/transport.md` §2 (owner rules); `docs/node.md` ("Seals that cannot complete"); `docs/sim.md`. Scope: **a shard whose owner died, lost its lease or stopped is written again by another node, quickly and without losing an acknowledged record.** Out of scope: early lease breaking on suspected death ("option 3", deferred), repair and erasure (8), reconcile/GC (7e).
+Status: **design approved 2026-12-03** (answers in section 12). Human gate: shard lease, handover, epoch and seal logic; the `Catalogue` contract (§7). Sources: design-notes §6, §9 ("Handover"), §16 (zombie-owner reads); `docs/replication.md` §4 (fencing), §7, §12–13; `docs/transport.md` §2 (owner rules); `docs/node.md` ("Seals that cannot complete"); `docs/sim.md`. Scope: **a shard whose owner died, lost its lease or stopped is written again by another node, quickly and without losing an acknowledged record.** Out of scope: early lease breaking on suspected death ("option 3", deferred), repair and erasure (8), reconcile/GC (7e).
 
 ## 1. Invariants touched
 
@@ -170,3 +170,11 @@ Each step: tests in the same change, `make check`, a 4000-seed sweep, an `mvp-pl
   - `seal` of one replica would also leave it immutable on disk, but needs a length, which phase A does not have without a scan.
   - Recommendation: `close` in phase A, `seal` in phase B.
 - **Q5. Reads trigger takeover** (§3): a GET to a free shard with a dead owner's unsealed volume takes the lease. The alternative is a background sweep, which needs a new catalogue query ("unsealed volumes of dead nodes"). Recommendation: request-triggered now; the sweep goes with 7e reconcile.
+
+## 12. Review answers (2026-12-03)
+
+1. **Invariant wording: approved.** The CLAUDE.md handover invariant now reads "fenced (epoch bumped, at least one replica closed or sealed) before the new owner writes, sealed afterwards".
+2. **Margin `LeaseTTL/3`: approved.** Reads stay with the owner while a shard has an open volume: read-your-writes (a GET after a `201` must see the new version, and only the owner's name map knows where it is), and dedup needs the same map. The margin therefore bounds zombie reads as well as acks.
+3. **Option 1: approved** in 7d, with `LeaseTTL` = `NodeTTL` = 10 s. Even clusters of hundreds of nodes do not load the catalogue with one heartbeat per node per period.
+4. **Fence by `close` in phase A, seal in phase B: approved.**
+5. **Request-triggered takeover, reads included: approved.** A background sweep comes with 7e reconcile.

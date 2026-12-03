@@ -23,12 +23,12 @@ A task is done only when `make check` passes. Fast loop (L0–L1 + short simulat
 
 ## Invariants — never break, never weaken a test that checks them
 
-- Only the node holding the catalogue's shard lease for (bucket, shard) opens or appends to that shard's volumes. On handover, the previous owner's open volumes are sealed (epoch bump) before the new owner writes.
+- Only the node holding the catalogue's shard lease for (bucket, shard) opens or appends to that shard's volumes. On handover, the previous owner's open volumes are fenced (epoch bumped, at least one replica closed or sealed) before the new owner writes, and sealed afterwards (`docs/handover.md` §4).
 - Latest version of a name = highest (volume number, seq). Never order versions by clocks.
 - Dedup compares only with the latest version: identical sha256 → `200`, store nothing; otherwise append a new version. Exception (decided 2026-12-03): if the owner cannot read the latest version (degraded: lookup uncertain), an unconditional PUT may store a duplicate, never a different ordering; a conditional PUT answers `503`.
 - A seq is never reused within a volume, even after a failed append (required for AES-GCM nonces: nonce = volume ID ‖ seq).
 - Ack only after **all** replicas fsync. Never ack on quorum.
-- One writer per open volume; replicas reject stale writers: a replica that is sealed, closed or unknown to its host refuses every append, so once a new owner has sealed one replica the old owner can never complete an all-replica ack (`docs/replication.md` §4).
+- One writer per open volume; replicas reject stale writers: a replica that is sealed, closed or unknown to its host refuses every append, so once a new owner has closed or sealed one replica the old owner can never complete an all-replica ack (`docs/replication.md` §4).
 - A restarted owner never resumes an open volume: it seals it (epoch bump, minimum committed length) and opens a new one. If no replica can be reached or sealed, the volume stays unsealed (never recorded empty) and recovery is retried; it is still never resumed.
 - On replica failure: **seal, don't repair** — seal at committed length, bump epoch, retry on a new volume.
 - Every read verifies the record header (magic, header CRC, seq, check, **name**) against the index entry before returning data. `.idx` and `.nidx` are caches: never trust them without that check; on mismatch, rebuild from the volume.
