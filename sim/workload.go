@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"storage4/disk"
@@ -61,7 +62,11 @@ func (w *World) pickName() (bucket, name string) {
 // put sends a PUT and updates the oracle. It returns an error on a
 // violation visible in the answer itself (invariant 3 and ack semantics).
 func (w *World) put(bucket, name string, body []byte) error {
-	sn := w.entry()
+	return w.putVia(w.entry(), bucket, name, body)
+}
+
+// putVia is put entering at sn.
+func (w *World) putVia(sn *simNode, bucket, name string, body []byte) error {
 	m := w.nm(bucket, name)
 	h := sha256.Sum256(body)
 	w.bodies[h] = body
@@ -102,7 +107,11 @@ func (w *World) applyPut(m *nameModel, h sha, identicalToLatest bool, code int) 
 
 // get sends a GET and checks the answer against the oracle (invariants 1, 2).
 func (w *World) get(bucket, name string) error {
-	sn := w.entry()
+	return w.getVia(w.entry(), bucket, name)
+}
+
+// getVia is get entering at sn.
+func (w *World) getVia(sn *simNode, bucket, name string) error {
 	m := w.nm(bucket, name)
 	r, rerr := w.routed(sn, http.MethodGet, bucket, name, nil)
 	w.note("GET %s/%s node=%s -> %d", bucket, name, sn.name, r.code)
@@ -318,7 +327,15 @@ func (w *World) netFault() error {
 	a := w.rng.IntN(len(w.nodes))
 	b := (a + 1 + w.rng.IntN(len(w.nodes)-1)) % len(w.nodes)
 	from, to := w.nodes[a].id, w.nodes[b].id
-	switch k := w.rng.IntN(4); k {
+	switch k := w.rng.IntN(5); k {
+	case 4:
+		// Late delivery of replica traffic (docs/handover.md §9): the next
+		// replica request on the link times out for the sender and reaches
+		// the host later (deliverParked), after the sender moved on.
+		// Forwarded client requests are not delayed until they carry a
+		// deadline (§12 item 6).
+		w.net.Delay(from, to, replicaPrefix)
+		w.note("NET delay-replica %s->%s", w.nodes[a].name, w.nodes[b].name)
 	case 0, 1, 2:
 		f := []tmem.Fault{tmem.DropRequest, tmem.DropResponse, tmem.Duplicate}[k]
 		w.net.Inject(from, to, f)
@@ -347,9 +364,151 @@ func (w *World) netFault() error {
 	return nil
 }
 
+// replicaPrefix is the path prefix of the replica service (node/replicasvc.go).
+const replicaPrefix = "/internal/replica/"
+
+// deliverParked hands one parked (late) request to its peer.
+func (w *World) deliverParked() {
+	i := w.rng.IntN(w.net.Parked())
+	st, err := w.net.DeliverParked(i)
+	w.note("NET late delivery #%d -> %d err=%v", i, st, err != nil)
+}
+
+// catalogueCut cuts one node off the catalogue while it still reaches its
+// peers and clients still reach it: its leases run out without it being
+// told (the zombie owner, docs/handover.md §5). Requests keep arriving,
+// some at the cut node.
+func (w *World) catalogueCut() error {
+	sn := w.nodes[w.rng.IntN(len(w.nodes))]
+	if sn.n == nil {
+		return nil
+	}
+	sn.cat.cut.Store(true)
+	w.note("CATCUT node=%s on", sn.name)
+	for range 1 + w.rng.IntN(3) {
+		w.advance(time.Duration(5+w.rng.IntN(20)) * time.Second)
+		for range 1 + w.rng.IntN(3) {
+			b, name := w.pickName()
+			via := w.entry()
+			if w.rng.IntN(2) == 0 {
+				via = sn
+			}
+			var err error
+			if w.rng.IntN(2) == 0 {
+				err = w.putVia(via, b, name, w.content())
+			} else {
+				err = w.getVia(via, b, name)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	sn.cat.cut.Store(false)
+	w.note("CATCUT node=%s off", sn.name)
+	w.advance(nodeTTL / 3)
+	return nil
+}
+
+// killAfterServe: the owner executes a forwarded PUT, its answer is lost,
+// and the owner dies before anything else happens (in a sequential world
+// that is the same as dying between serving and answering).
+func (w *World) killAfterServe() error {
+	b, name := w.pickName()
+	o := w.ownerOf(b, name)
+	if o < 0 || w.nodes[o].n == nil {
+		return w.put(b, name, w.content())
+	}
+	owner := w.nodes[o]
+	entry := w.nodes[(o+1+w.rng.IntN(len(w.nodes)-1))%len(w.nodes)]
+	w.net.Inject(entry.id, owner.id, tmem.DropResponse)
+	w.note("KILL-AFTER-SERVE owner=%s entry=%s", owner.name, entry.name)
+	if err := w.putVia(entry, b, name, w.content()); err != nil {
+		return err
+	}
+	w.net.Heal()
+	open := map[uint64]bool{}
+	for _, v := range owner.n.DebugState().OpenVolumes {
+		open[v.ID] = true
+	}
+	w.kill(owner)
+	if err := w.restart(owner, true); err != nil {
+		return err
+	}
+	w.quiesce()
+	return w.checkRestarted(owner, open)
+}
+
+// raceStep sends two PUTs of one name with different contents at the same
+// time, through two entry nodes (overlapping first writes when the shard is
+// new: both may try to choose an owner). Ordering past the start is the Go
+// scheduler's, so runs with race steps are not reproducible (docs/sim.md).
+// Routing counters cannot be attributed to one of two concurrent requests,
+// so invariants 10 and 11 are not checked for them; everything else is.
+func (w *World) raceStep() error {
+	b, name := w.pickName()
+	m := w.nm(b, name)
+	type racer struct {
+		sn   *simNode
+		h    sha
+		body []byte
+		code int
+	}
+	rs := []*racer{{sn: w.entry(), body: w.content()}, {sn: w.entry(), body: w.content()}}
+	for _, r := range rs {
+		r.h = sha256.Sum256(r.body)
+		w.bodies[r.h] = r.body
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for _, r := range rs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			r.code = w.call(r.sn, http.MethodPut, b, name, r.body).code
+		}()
+	}
+	close(start)
+	wg.Wait()
+	w.note("RACE PUT %s/%s via %s,%s -> %d,%d", b, name, rs[0].sn.name, rs[1].sn.name, rs[0].code, rs[1].code)
+	var acked, failed []sha
+	for _, r := range rs {
+		switch r.code {
+		case http.StatusCreated:
+			acked = append(acked, r.h)
+		case http.StatusOK:
+			// Each racer's content is new: "identical to the latest" can
+			// only mean the other racer's content, which differs.
+			return fmt.Errorf("invariant 3: racing PUT of new content answered 200 (identical)")
+		default:
+			failed = append(failed, r.h)
+		}
+	}
+	// Either acknowledged racer may be the latest; a failed one may have
+	// been stored after either.
+	if len(acked) > 0 {
+		m.latest, m.unknown = &acked[0], map[sha]bool{}
+		for _, h := range acked[1:] {
+			m.unknown[h] = true
+		}
+	}
+	for _, h := range failed {
+		m.unknown[h] = true
+	}
+	return nil
+}
+
 // Step runs one random step, then checks every invariant.
 func (w *World) Step() error {
 	w.stepNo++
+	if w.cfg.Races && w.rng.IntN(10) == 0 {
+		if err := w.raceStep(); err != nil {
+			return err
+		}
+		w.quiesce()
+		return w.CheckAll()
+	}
 	var err error
 	switch p := w.rng.IntN(100); {
 	case p < 40:
@@ -376,12 +535,19 @@ func (w *World) Step() error {
 		w.diskFault()
 	case p < 91:
 		err = w.netFault()
-	case p < 94:
+	case p < 93:
 		err = w.outageWindow()
-	case p < 97:
+	case p < 95:
 		err = w.cleanRestart()
-	default:
+	case p < 97:
 		err = w.crashNode()
+	case p < 98:
+		err = w.killAfterServe()
+	default:
+		err = w.catalogueCut()
+	}
+	if err == nil && w.net.Parked() > 0 && w.rng.IntN(3) == 0 {
+		w.deliverParked()
 	}
 	if err != nil {
 		return err
@@ -415,6 +581,9 @@ func (w *World) Run() error {
 		for _, f := range sn.flts {
 			f.SetInjector(nil)
 		}
+	}
+	for w.net.Parked() > 0 {
+		w.deliverParked() // late messages arrive after everything else
 	}
 	w.note("SETTLE")
 	w.advance(nodeTTL)

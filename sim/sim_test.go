@@ -50,6 +50,17 @@ func TestSeeds(t *testing.T) {
 	}
 }
 
+// TestRacySeeds runs seeds with race steps (concurrent PUTs). They are not
+// reproducible beyond the start barrier; a failure prints the seed and the
+// trace, and is replayed to see whether it recurs (docs/sim.md).
+func TestRacySeeds(t *testing.T) {
+	n := seedCount() / 4
+	start := seedStart()
+	for i := range n {
+		runSeed(t, Config{Seed: start + uint64(i), Races: true})
+	}
+}
+
 func TestSameSeedSameTrace(t *testing.T) {
 	a := runSeed(t, Config{Seed: 42})
 	b := runSeed(t, Config{Seed: 42})

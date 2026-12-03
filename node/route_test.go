@@ -393,3 +393,36 @@ func TestLeaseRaceOnNewShardIsRetriedByTheRouter(t *testing.T) {
 		t.Fatalf("read back %d %q", code, got)
 	}
 }
+
+// As above, but the receiver itself won the race: after the 421 the retry
+// resolves to the receiver, which must handle the PUT with the body it
+// already read for the forward, not the consumed request body (found by the
+// simulator's race steps, 2026-12-03: a 0-byte version was stored and
+// acknowledged).
+func TestRetryResolvingToSelfKeepsTheBody(t *testing.T) {
+	c := newCluster(t, 3)
+	ctx := context.Background()
+	b, _, err := c.cat.CreateBucket(ctx, "bk", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := names.Shard("dir/a", uint32(b.Shards))
+	recv, chosen := 0, 1
+	if _, err := c.cat.AcquireShard(ctx, "bk", int(s), c.ids[recv], 30*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	hr := &hideOwner{Catalogue: c.cat}
+	hc := &hideOwner{Catalogue: c.cat}
+	hr.hide.Store(true)
+	hc.hide.Store(true)
+	c.nodes[recv].d.Catalogue, c.nodes[chosen].d.Catalogue = hr, hc
+	c.nodes[recv].d.OwnerPolicy = fixedOwner{c.ids[chosen]}
+	c.net.OnDeliver(func() { hr.hide.Store(false); hc.hide.Store(false) })
+
+	if code, body := c.do(recv, "PUT", "/b/bk/dir/a", []byte("raced to myself")); code != 201 {
+		t.Fatalf("raced first write: %d %q, want 201", code, body)
+	}
+	if code, got := c.do(2, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "raced to myself" {
+		t.Fatalf("read back %d %q", code, got)
+	}
+}

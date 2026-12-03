@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -245,6 +246,13 @@ func (n *Node) routeObject(w http.ResponseWriter, r *http.Request, bucket, name 
 			return true
 		}
 		if target == n.nodeID {
+			if pb.loaded {
+				// A retry that resolved to us after the first attempt was
+				// relayed: the request body was consumed into pb, so the
+				// local handler reads the buffered copy (simulator race
+				// steps, 2026-12-03: a 0-byte version was acknowledged).
+				r.Body = io.NopCloser(bytes.NewReader(pb.data))
+			}
 			return false
 		}
 		if forwarded {
@@ -320,6 +328,9 @@ func (n *Node) relay(w http.ResponseWriter, r *http.Request, target catalogue.No
 		}
 		pb.reserved = reserve
 		body, err := readBody(r.Body, limit, reserve)
+		if err == nil && r.ContentLength >= 0 && int64(len(body)) != r.ContentLength {
+			err = errBadRequest // truncated body
+		}
 		if err != nil {
 			n.cnt.putsRejected.Add(1)
 			n.fail(w, err)

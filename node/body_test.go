@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"mime/multipart"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -90,4 +91,19 @@ func TestReadMultipartErrors(t *testing.T) {
 	if meta, file, err := readMultipart(body, boundary, 1<<20); err != nil || meta != nil || string(file) != "x" {
 		t.Fatalf("no metadata: %q %q %v", meta, file, err)
 	}
+}
+
+// A body shorter than its Content-Length (the client went away mid-upload)
+// is refused, never stored as a truncated version.
+func TestTruncatedBodyIsRefused(t *testing.T) {
+	r := newRig(t, 3)
+	r.want(r.do("PUT", "/b/bk", nil), 201)
+	req := httptest.NewRequest("PUT", "/b/bk/dir/a", bytes.NewReader([]byte("only part")))
+	req.ContentLength = 100
+	rec := httptest.NewRecorder()
+	r.n.Handler().ServeHTTP(rec, req)
+	if rec.Code != 400 {
+		t.Fatalf("truncated PUT: %d, want 400", rec.Code)
+	}
+	r.want(r.do("GET", "/b/bk/dir/a", nil), 404)
 }

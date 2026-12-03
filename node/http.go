@@ -344,6 +344,12 @@ func (n *Node) handlePut(ctx context.Context, w http.ResponseWriter, r *http.Req
 		req.meta, req.payload, err = readMultipart(r.Body, params["boundary"], reserve)
 	} else {
 		req.payload, err = readBody(r.Body, MaxFileSize, reserve)
+		// readBody takes an early end of the stream as the end of the body,
+		// so a body shorter than its Content-Length (a client gone mid-upload,
+		// or a consumed body) must be refused here, never stored.
+		if err == nil && r.ContentLength >= 0 && int64(len(req.payload)) != r.ContentLength {
+			err = errBadRequest
+		}
 	}
 	if err != nil {
 		n.cnt.putsRejected.Add(1)
