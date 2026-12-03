@@ -273,7 +273,7 @@ store db      – catalogue bootstrap, init, status, migrate, verify (§13)
 
 **Write path:**
 1. Any node receives `PUT /b/{bucket}/{name}`; validates bucket and name; **buffers the whole file in memory** (≤ 100 MiB) under the node's memory budget; computes SHA-256; checks `Content-Digest` if sent (`400` on mismatch).
-2. Computes `shard = SHA-256(name) mod S` and the rendezvous owner of (bucket, shard); forwards metadata, body and hash. "Not owner, try X" → retry there.
+2. Computes `shard = SHA-256(name) mod S` and the owner of (bucket, shard): the lease holder; else, while the shard has an unsealed volume, the node that owns it; else (a new or fully sealed shard) the node chosen by the owner-allocation policy (load-aware, power of two choices with a rendezvous tie-break), so placement does not depend on how clients spread requests. Forwards the request (one hop at most); "not owner" (`421`) → resolve again once. See `docs/transport.md`.
 3. Owner (holding the shard lease) looks up the latest version (§7).
 4. Conditions: `If-None-Match: *` and a version exists → `412`; `If-Match` and the latest ETag differs → `412`.
 5. Latest version's sha256 equals the new hash **and** its metadata bytes equal the new metadata → **`200`, nothing stored** (metadata is compared only after a sha256 match, by reading region A of the latest record).

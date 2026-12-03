@@ -40,11 +40,12 @@ Paths under `/internal/replica/…` on the internal listener, authenticated by t
 
 | Verb | Meaning | Server action |
 |---|---|---|
-| `create` | open a new replica | `volume.Create` with the header the owner built; register an in-memory writer in the **open-replica registry** keyed by volume ID |
-| `append` | batch of entries | `Writer.Append(entries)` (group commit already batched by the owner); returns locators and committed length; fsync before answering |
-| `seal` | `SealFile`-style seal at `(epoch, committed)` | close the writer if any, `volume.SealFile(path, committed, epoch, check)`, build `.idx` and `.nidx` from the file (`ensureIdx` / `Store.Rebuild`), fsync; idempotent |
+| `create` | open a new replica | `volume.Create` with the header the owner built and the owner's check-generator seeds; register an in-memory writer in the **open-replica registry** keyed by (disk, volume) |
+| `append` | batch of entries, with the base length it must start at | refused unless the replica is open and exactly at the base length (duplicate/replay guard); `Writer.Append(entries)`; returns locators and committed length; fsync before answering |
+| `seal` | mode `live` or `file`, at `(epoch, committed)` | `live`: a healthy writer exactly at `committed` seals itself; otherwise (or mode `file`) `volume.SealFile(path, committed, epoch, check)`; then build `.idx` and `.nidx` from the file; idempotent |
+| `close` | drop the writer | the owner abandons or closes the volume (best effort) |
 | `lookup` | sealed volume, by name | `Store.Lookup(bucket, volume, name)`; returns the locator or "not found"; the server has verified the name in the record |
-| `readhead` | read a record | `volume.ReadHead(file, loc, name)`; returns the raw fixed header and region A bytes, then the raw region B (payload) stream |
+| `readhead` | read a record | returns the record's raw bytes at the locator, uninterpreted; the owner verifies them (§6) |
 | `stat` | committed length and sealed flag | for recovery decisions |
 
 - **Indexes are built by each replica from its own sealed file**, not shipped by the owner. Today the owner hands the in-memory name map to every local disk's store at seal (`d.store.Write(..., builder)`); remote replicas cannot use that. A scan of a ≤1 GiB volume at seal costs one sequential read. The owner keeps using its in-memory map for local replicas as now (fast path), so single-node behaviour and speed do not change.
@@ -64,7 +65,7 @@ Corollary: this relies on the owner using its **own acked length**, not replica-
 ## 5. Write path
 
 1. `openNewLocked`: choose three disks (§8), `OpenVolume` in the catalogue (lease-gated), then `create` on each replica **in parallel**; if any create fails, mark that disk suspect and choose again (as today for local disks); if none can be completed, `503`.
-2. Committer: as today, but `Append` goes to the three `replica`s in parallel. Remote replicas get a per-batch **timeout** (`Config.ReplicaTimeout`, default 10 s on the injected clock via `Clock.After` and context cancel). A timeout counts as a replica failure.
+2. Committer: as today, but `Append` goes to the three `replica`s in parallel. A remote call that does not answer within **`ReplicaTimeout`** (default 10 s) fails; the timeout is enforced by the HTTP transport (milestone 9), not by a timer in the node (§13, step 4). A failed call counts as a replica failure.
 3. Any failure (error, timeout, `409`, short reply, replicas disagree on locators) kills the volume as today: the batch is not acked, the volume is sealed and the request retries on a new volume (up to three attempts).
 4. `ov.final`, the length the owner seals at, is the **owner's acked length**: the committed length after the last batch that was acknowledged. Today it is the minimum of the writers' lengths; with remote replicas the owner cannot read a failed or silent replica's length, and does not need to: everything acked is on all replicas, and everything beyond was never acked.
 5. Seal: `BeginSeal` → `seal(epoch, acked)` on every replica in parallel → replicas that answered build indexes locally → `FinishSeal`. A replica that fails is a dud (marked `failed` in the catalogue) **only after at least one other replica sealed** (existing rule). Pending seals, retry from `tick` and `Stop`, `errNoReplicaSealed`: unchanged; the retry now issues `seal` to remote replicas again, and the replica service treats `seal` on an already sealed file as a no-op that fsyncs (idempotent, as `SealFile` is).
@@ -79,7 +80,7 @@ Corollary: this relies on the owner using its **own acked length**, not replica-
 
 ## 7. Recovery and takeover
 
-- **Start** (existing `recoverAll`): the node seals the volumes **it owns** (node part of the volume ID equals its own ID) that are `open` or `sealing` in the catalogue, now by `stat` + `seal` on the remote replicas too: committed length = the minimum over replicas that answer (at least one must), `BeginSeal`, `seal` everywhere reachable, indexes, `FinishSeal`; unreachable replicas become duds only if another replica sealed. It no longer iterates "volumes on my disks" (`ListDiskVolumes`), which would include other nodes' replicas; owned volumes are found by listing the shard volumes of the buckets (or `ListDiskVolumes` filtered by owner node part).
+- **Start** (existing `recoverAll`): the node seals the volumes **it owns** (node part of the volume ID equals its own ID) that are `open` or `sealing` in the catalogue, now by `stat` + `seal` on the remote replicas too: committed length = the minimum over replicas that answer (at least one must), `BeginSeal`, `seal` everywhere reachable, indexes, `FinishSeal`; unreachable replicas become duds (`failed`) only if another replica sealed. If no replica answers, or none can be sealed, the shard is deferred and retried from `tick`; `Start` does not fail (§13). It no longer iterates "volumes on my disks" (`ListDiskVolumes`), which would include other nodes' replicas; owned volumes are found by listing the shard volumes of the buckets (or `ListDiskVolumes` filtered by owner node part).
 - A node that merely **hosts** replicas of other nodes' volumes does nothing at start: its registry is empty, so those owners' next `append` fails and they seal.
 - **Takeover of a shard by another node while its owner is alive or dead** (an open volume exists, the lease is free or expired): this is **7d**. In 7c the 7b routing rule 2 is relaxed only to: *a shard whose volumes are all sealed may be owned by any node* (a new owner needs no data on its own disks any more). A shard whose newest volume is still `open`/`sealing` stays with the node that owns that volume (rule 2 as now, `503` while that node is down) until 7d.
 
@@ -175,4 +176,4 @@ New/extended checks: replicas of every volume are on distinct nodes whenever thr
 - Invariant 3 amended (design-notes §14): an identical PUT may store a duplicate when the owner could not read the latest version. The node counts these (`uncertain_writes`, `DebugState.UncertainWrites`); the simulator allows the duplicate only when the owner reports it, and logs it in the trace. This is also what the 7d write-availability plan (write before the old volume is indexed) relies on.
 - Simulator: end-of-run liveness check (`checkSettled`): after the network, catalogue and disks are healthy again and a lease TTL passes, every unsealed volume must be open on its owner.
 - Not done: skipping volumes known to be empty (creation failed before any append) in lookups, which would remove the 503 window after a failed create (optional, gated: version ordering).
-
+- Done 2026-12-03 (human request): lookups skip unsealed volumes known to be empty: a volume whose creation failed in this process before any append was sent cannot hold a record on any replica. Kept in memory (`knownEmpty`), dropped when the volume is seen sealed; after a restart such a volume is unknown again and makes lookups uncertain until recovered. Test `TestKnownEmptyFailedCreateDoesNotBlockReads` (fails with 503 without the skip).

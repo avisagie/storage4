@@ -75,6 +75,8 @@ type Node struct {
 	routes      routeCache
 	hosted      hostRegistry // open replicas this node writes for owners (replica service)
 	suspects    suspectDisks // remote disks to avoid after a replica failure
+	emptyMu     sync.Mutex
+	knownEmpty  map[catalogue.VolumeID]bool // unsealed volumes this process created but never appended to
 	deferMu     sync.Mutex
 	deferred    map[shardKey]bool // shards whose leftover volumes could not be recovered yet
 	hostsMu     sync.Mutex
@@ -821,6 +823,30 @@ func (n *Node) recoverVolume(ctx context.Context, l catalogue.Lease, v catalogue
 	}
 	n.cnt.volumesSealed.Add(1)
 	return nil
+}
+
+// markKnownEmpty records that a volume's creation failed in this process
+// before any append was sent: no replica can hold a record. In memory only;
+// after a restart such a volume is unknown again (503 until recovered).
+func (n *Node) markKnownEmpty(id catalogue.VolumeID) {
+	n.emptyMu.Lock()
+	defer n.emptyMu.Unlock()
+	if n.knownEmpty == nil {
+		n.knownEmpty = map[catalogue.VolumeID]bool{}
+	}
+	n.knownEmpty[id] = true
+}
+
+func (n *Node) isKnownEmpty(id catalogue.VolumeID) bool {
+	n.emptyMu.Lock()
+	defer n.emptyMu.Unlock()
+	return n.knownEmpty[id]
+}
+
+func (n *Node) forgetKnownEmpty(id catalogue.VolumeID) {
+	n.emptyMu.Lock()
+	defer n.emptyMu.Unlock()
+	delete(n.knownEmpty, id)
 }
 
 func (n *Node) deferRecovery(k shardKey) {

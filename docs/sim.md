@@ -1,6 +1,6 @@
 # Simulator (`sim/`), milestone 7 step 1
 
-Status: **design approved 2026-11-19 (determinism contract, `DebugState`, 200 seeds); 7a implemented 2026-11-19** (see "7a as built" and "Findings" at the end). Sources: design-notes §14 (simulation invariants, build order), §15; `docs/node.md` §4, §6, §7, §11; `docs/disk.md`; `docs/catalogue.md`. No gated logic (leases, handover, epochs, seal, GC) changes in this step; the simulator only drives and checks the existing `node/`.
+Status: **design approved 2026-11-19 (determinism contract, `DebugState`, 200 seeds); 7a implemented 2026-11-19, extended in 7b (forwarding, network faults, invariants 10-11, `docs/transport.md` §9) and 7c (replicas across nodes, end-of-run liveness check, `docs/replication.md` §13)** (see "7a as built" and "Findings" at the end). Sources: design-notes §14 (simulation invariants, build order), §15; `docs/node.md` §4, §6, §7, §11; `docs/disk.md`; `docs/catalogue.md`. No gated logic (leases, handover, epochs, seal, GC) changes in this step; the simulator only drives and checks the existing `node/`.
 
 ## 1. Purpose and non-goals
 
@@ -86,11 +86,13 @@ From design-notes §14, each as a function `func(w *World) error` in `invariants
 
 1. Every acked PUT is readable by name (GET via a random live node) while one replica survives, until a newer version or erase.
 2. GET returns the latest acked version by (volume number, seq), never by wall clock; the sim checks the order against the catalogue's volume numbers and the record seq read from disk.
-3. A PUT identical to the latest stores nothing: the volume record counts do not change and the answer is `200`.
+3. A PUT identical to the latest stores nothing: the answer is `200`. Amended 2026-12-03: a `201` (duplicate) is allowed only when the owner reports that it could not read the latest version (`DebugState.UncertainWrites`), and is logged in the trace.
 4. At most one node holds a (bucket, shard) lease; only the holder's node has an open volume for it (checked from the catalogue and from node introspection `node.DebugState`, see below).
 5. No volume has two active writers; no seq reused in a volume (scan all replicas of every volume: seqs strictly increasing, no duplicates, none reused after a failed append).
-6. A restarted node never appends to a volume it had open before the restart (record the volume IDs open at crash; after restart their replicas' committed length must not grow unless sealed: they are sealed and unchanged).
-7. Replicas agree up to the committed length (byte compare of replicas of each sealed volume; of open volumes up to the minimum committed length).
+6. A restarted node never appends to a volume it had open before the restart; after the restart its leftover volumes are sealed, or (since 7c) listed in `DebugState.DeferredShards` because no replica could be reached or sealed (record the volume IDs open at crash; after restart their replicas' committed length must not grow unless sealed: they are sealed and unchanged).
+7. Replicas agree up to the committed length (byte compare of replicas of each sealed volume; of open volumes up to the minimum committed length). A sealed volume with records must have every `ok` replica file; an unsealed one may list a replica whose creation never happened.
+10, 11. Routing (7b): a client request is relayed at most twice and only by its entry node; a node executes an object request itself only if it holds the shard's lease or nobody does.
+Liveness (7c): after faults stop and a lease TTL passes, every unsealed volume is open on its owner.
 8. Deleted buckets never accept writes; GC never deletes a volume unknown to the catalogue (applies when GC exists).
 9. Erased names stay erased (milestone 8).
 

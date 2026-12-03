@@ -290,3 +290,42 @@ func TestFailedCreateIsRecoveredByTickUnderTheLease(t *testing.T) {
 		t.Fatalf("put after recovery: %d", code)
 	}
 }
+
+// A volume whose creation failed before any append holds no record anywhere,
+// so while it waits to be recovered it must not make lookups uncertain: reads
+// of names in older volumes still answer.
+func TestKnownEmptyFailedCreateDoesNotBlockReads(t *testing.T) {
+	c := newCluster(t, 3)
+	o := 0
+	c.nodes[o].d.OwnerPolicy = fixedOwner{c.ids[o]}
+	if code, _ := c.do(o, "PUT", "/b/bk/dir/a", []byte("old")); code != 201 {
+		t.Fatal(code)
+	}
+	// A clean restart seals volume 1 and releases the lease; the next write
+	// opens a new volume.
+	c.stop(o)
+	c.start(o)
+	c.nodes[o].d.OwnerPolicy = fixedOwner{c.ids[o]}
+	// New volume files cannot be created anywhere: the owner's own disks
+	// refuse the rename that publishes a new volume file, the others are cut.
+	c.net.Cut(c.ids[o], c.ids[1])
+	c.net.Cut(c.ids[o], c.ids[2])
+	for _, f := range c.flts[o] {
+		f.SetInjector(func(op disk.Op) disk.Decision {
+			if op.Kind == disk.OpRename && len(op.Path) > 3 && op.Path[:3] == "bk/" {
+				return disk.Decision{Err: disk.ErrIO}
+			}
+			return disk.Decision{}
+		})
+	}
+	if code, _ := c.do(o, "PUT", "/b/bk/dir/a", []byte("new")); code != 503 {
+		t.Fatalf("put without a replica set: %d", code)
+	}
+	if d := c.nodes[o].DebugState().DeferredShards; len(d) != 1 {
+		t.Fatalf("expected the failed volume to wait for recovery: deferred=%v", d)
+	}
+	// Volume 1 has a replica on the owner's own disk, readable as before.
+	if code, got := c.do(o, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "old" {
+		t.Fatalf("read past a known-empty unsealed volume: %d %q", code, got)
+	}
+}

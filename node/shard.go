@@ -118,7 +118,10 @@ func (sh *shard) refreshLocked(ctx context.Context) error {
 	}
 	sh.unknown = sh.unknown[:0]
 	for _, v := range vols {
-		if v.State != catalogue.VolumeSealed && !ours[v.ID] {
+		switch {
+		case v.State == catalogue.VolumeSealed:
+			sh.n.forgetKnownEmpty(v.ID)
+		case !ours[v.ID] && !sh.n.isKnownEmpty(v.ID):
 			sh.unknown = append(sh.unknown, v.VolumeNumber)
 		}
 	}
@@ -284,6 +287,9 @@ func (sh *shard) openNewLocked(ctx context.Context) (*openVolume, error) {
 		for _, r := range reps {
 			r.close()
 		}
+		// No append was ever sent to this volume, so no replica can hold a
+		// record: lookups need not wait for it (docs/replication.md §13).
+		n.markKnownEmpty(vol.ID)
 		// The volume is registered but unusable: seal what exists and move on.
 		if err := n.recoverVolume(ctx, sh.lease, vol); err != nil {
 			// Not sealable now (e.g. a replica host unreachable): tick retries
