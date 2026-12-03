@@ -243,3 +243,29 @@ func TestRoutingChecksFire(t *testing.T) {
 		t.Fatalf("unowned shard: %v", err)
 	}
 }
+
+func TestPlacementCheckFires(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	if _, _, err := w.cat.CreateBucket(ctx, "bk0", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.checkPlacement(); err != nil {
+		t.Fatalf("clean world: %v", err)
+	}
+	// A volume on three disks of one node, while all three nodes were fine
+	// and the owner raised nothing.
+	sn := w.nodes[0]
+	l, err := w.cat.AcquireShard(ctx, "bk0", 0, sn.id, nodeTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disks []catalogue.DiskID
+	for d := range 3 {
+		disks = append(disks, catalogue.DiskID{1, byte(d + 1)})
+	}
+	if _, err := w.cat.OpenVolume(ctx, l, catalogue.OpenParams{ID: catalogue.VolumeID(uint64(sn.id)<<48 | 0xfff0), Disks: disks, FormatMajor: 1}); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, w.checkPlacement(), "placement")
+}

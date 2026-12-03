@@ -105,6 +105,7 @@ func Run(t *testing.T, f Factory) {
 		"Leases":           testLeases,
 		"LeaseExpiry":      testLeaseExpiry,
 		"Volumes":          testVolumes,
+		"NodeUnsealed":     testNodeUnsealedVolumes,
 		"Seal":             testSeal,
 		"Fencing":          testFencing,
 		"Replicas":         testReplicas,
@@ -740,5 +741,33 @@ func testConcurrentOpen(t *testing.T, f Factory) {
 		if !seen[o] {
 			t.Fatalf("volume numbers not dense: %v", ords)
 		}
+	}
+}
+
+func testNodeUnsealedVolumes(t *testing.T, f Factory) {
+	e := newEnv(t, f)
+	e.cluster(2)
+	e.bucket("b", 2)
+	l := e.lease("b", 0, 1)
+	sealed := e.open(l, 1, disk(11), disk(21))
+	sealing := e.open(l, 2, disk(11), disk(21))
+	open := e.open(l, 3, disk(11), disk(21))
+	ep, err := e.c.BeginSeal(e.ctx, l, sealed.ID)
+	e.must(err)
+	e.must(e.c.FinishSeal(e.ctx, l, sealed.ID, ep, 64, 0))
+	_, err = e.c.BeginSeal(e.ctx, l, sealing.ID)
+	e.must(err)
+	other := e.open(e.lease("b", 1, 2), 1, disk(21))
+	got, err := e.c.ListNodeUnsealedVolumes(e.ctx, 1)
+	e.must(err)
+	if len(got) != 2 || got[0].ID != sealing.ID || got[1].ID != open.ID ||
+		got[0].State != catalogue.VolumeSealing || len(got[1].Replicas) != 2 {
+		t.Fatalf("node 1: %+v", got)
+	}
+	if got, _ = e.c.ListNodeUnsealedVolumes(e.ctx, 2); len(got) != 1 || got[0].ID != other.ID {
+		t.Fatalf("node 2: %+v", got)
+	}
+	if got, _ = e.c.ListNodeUnsealedVolumes(e.ctx, 3); len(got) != 0 {
+		t.Fatalf("node 3: %+v", got)
 	}
 }

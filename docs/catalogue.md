@@ -33,7 +33,7 @@ The Go interface in `catalogue/catalogue.go` is the source of truth (every metho
 |---|---|
 | `Buckets` | `CreateBucket` (idempotent; conflict on different S; deleted refuses), `GetBucket`, `DeleteBucket` (also clears the bucket's shard leases), `ListBuckets` |
 | `Leases` | `AcquireShard`, `RenewShard`, `ReleaseShard`, `ShardOwner` |
-| `Volumes` | `OpenVolume(lease, OpenParams)`, `BeginSeal`, `FinishSeal`, `GetVolume`, `ListShardVolumes` (newest volume number first), `ListDiskVolumes`, `SetReplicaState`, `AddReplica` |
+| `Volumes` | `OpenVolume(lease, OpenParams)`, `BeginSeal`, `FinishSeal`, `GetVolume`, `ListShardVolumes` (newest volume number first), `ListDiskVolumes`, `ListNodeUnsealedVolumes` (open or sealing volumes owned by a node, by volume ID; added 2026-12-03, human-approved), `SetReplicaState`, `AddReplica` |
 | `Erasures` | `AddErasures`, `ShardErasures`, `PendingErasures`, `MarkErasureApplied`, `ListErasures` (paged export) |
 | `Cluster` | `AssignNodeID`, `RegisterDisk`, `SetDiskState`, `Heartbeat`, `Goodbye` (clean shutdown frees the node ID at once; added 2026-11-05), `LiveNodes`, `Disks` |
 

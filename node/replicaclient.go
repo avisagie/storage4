@@ -211,6 +211,18 @@ func (r *remoteReplica) suspect(now time.Time) { r.n.suspects.mark(r.id, now) }
 // streaming).
 func (n *Node) remoteReadHead(ctx context.Context, host catalogue.NodeID, id catalogue.DiskID, bucket string, vol uint64,
 	loc volume.Locator, name string) (*volume.Head, func(), error) {
+	// The whole record is held in memory until the caller releases it, so it
+	// is reserved from the request memory budget first (503 when full).
+	reserve := int64(loc.Len)
+	if !n.budget.tryAcquire(reserve) {
+		return nil, nil, errBudget
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			n.budget.release(reserve)
+		}
+	}()
 	status, out, err := n.replicaCall(ctx, host, "readhead", id, bucket, vol, nil, appendLocator(nil, loc))
 	if err != nil {
 		return nil, nil, err
@@ -225,7 +237,9 @@ func (n *Node) remoteReadHead(ctx context.Context, host catalogue.NodeID, id cat
 	if err != nil {
 		return nil, nil, err
 	}
-	return h, func() {}, nil
+	ok = true
+	var once sync.Once
+	return h, func() { once.Do(func() { n.budget.release(reserve) }) }, nil
 }
 
 // remoteLookup finds name in a sealed replica on another node through its

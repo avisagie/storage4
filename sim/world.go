@@ -174,6 +174,29 @@ func (w *World) Logs() string {
 	return string(w.logs.b)
 }
 
+// simAlarms counts every raise per alarm ID, across restarts of the node.
+type simAlarms struct {
+	mu     sync.Mutex
+	raised map[node.AlarmID]int
+}
+
+func (a *simAlarms) Raise(id node.AlarmID, _ node.Severity, _ string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.raised == nil {
+		a.raised = map[node.AlarmID]int{}
+	}
+	a.raised[id]++
+}
+
+func (a *simAlarms) Clear(node.AlarmID) {}
+
+func (a *simAlarms) count(id node.AlarmID) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.raised[id]
+}
+
 type simNode struct {
 	idx   int
 	name  string
@@ -181,6 +204,7 @@ type simNode struct {
 	mems  []*disk.Mem
 	flts  []*disk.Faulty
 	cat   *nodeCat
+	alarm simAlarms
 	n     *node.Node
 	start int // number of Starts so far, seeds the node's random source
 }
@@ -210,6 +234,7 @@ type World struct {
 	stepNo        int
 	unleased      map[uint64]int64 // open volumes seen without a lease, with their committed length
 	sealedChecked map[catalogue.VolumeID]int
+	placeChecked  map[catalogue.VolumeID]bool
 	full          bool // check every sealed volume now
 	trace         []string
 	hash          uint64
@@ -239,6 +264,7 @@ func New(cfg Config) (*World, error) {
 		bodies:        map[sha][]byte{},
 		sealedHash:    map[string][32]byte{},
 		sealedChecked: map[catalogue.VolumeID]int{},
+		placeChecked:  map[catalogue.VolumeID]bool{},
 		sealedLen:     map[catalogue.VolumeID]int64{}}
 	w.net = tmem.New()
 	w.cat = mem.New(w.clk, simMeta, catalogue.Options{NodeTTL: nodeTTL})
@@ -293,7 +319,7 @@ func (w *World) startNode(sn *simNode) error {
 		seed[8+i] = byte(w.cfg.Seed >> (8 * i))
 	}
 	n, err := node.Start(context.Background(), w.nodeConfig(sn), node.Deps{
-		Clock: w.clk, Rand: rand.NewChaCha8(seed), Disks: fss, Catalogue: sn.cat, Transport: w.net.Endpoint(sn.id),
+		Clock: w.clk, Rand: rand.NewChaCha8(seed), Disks: fss, Catalogue: sn.cat, Transport: w.net.Endpoint(sn.id), Alarms: &sn.alarm,
 		Logger: slog.New(slog.NewTextHandler(&w.logs, &slog.HandlerOptions{Level: slog.LevelWarn}))})
 	if err != nil {
 		return fmt.Errorf("start %s: %w", sn.name, err)

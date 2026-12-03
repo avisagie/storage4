@@ -266,29 +266,14 @@ func (n *Node) closeStores() {
 func (n *Node) recoverAll(ctx context.Context) error {
 	// The volumes this node owns (node part of the volume ID) that are not
 	// sealed. With replicas on other nodes' disks they need not have a
-	// replica here, so every shard of every bucket is listed. Start-time only;
-	// a catalogue query for "unsealed volumes of node X" would make this
-	// cheap (open item, docs/replication.md §13).
+	// replica here, so they are found by owner, not by disk.
 	pending := map[shardKey]bool{}
-	buckets, err := n.d.Catalogue.ListBuckets(ctx)
+	vols, err := n.d.Catalogue.ListNodeUnsealedVolumes(ctx, n.nodeID)
 	if err != nil {
 		return err
 	}
-	for _, b := range buckets {
-		if b.State == catalogue.BucketDeleted {
-			continue // pull-based GC removes its volumes
-		}
-		for s := range b.Shards {
-			vols, err := n.d.Catalogue.ListShardVolumes(ctx, b.Name, s)
-			if err != nil {
-				return err
-			}
-			for _, v := range vols {
-				if v.State != catalogue.VolumeSealed && v.ID.Node() == n.nodeID {
-					pending[shardKey{v.Bucket, v.Shard}] = true
-				}
-			}
-		}
+	for _, v := range vols {
+		pending[shardKey{v.Bucket, v.Shard}] = true
 	}
 	keys := make([]shardKey, 0, len(pending))
 	for k := range pending {
@@ -304,6 +289,9 @@ func (n *Node) recoverAll(ctx context.Context) error {
 		b, err := n.d.Catalogue.GetBucket(ctx, k.bucket)
 		if err != nil {
 			return err
+		}
+		if b.State == catalogue.BucketDeleted {
+			continue // pull-based GC removes its volumes
 		}
 		sh := n.shardOf(b, k.shard)
 		sh.mu.Lock()

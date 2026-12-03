@@ -10,6 +10,7 @@ import (
 
 	"storage4/catalogue"
 	"storage4/disk"
+	"storage4/node"
 	"storage4/volume"
 )
 
@@ -19,6 +20,9 @@ func (w *World) CheckAll() error {
 		return err
 	}
 	if err := w.checkVolumes(); err != nil {
+		return err
+	}
+	if err := w.checkPlacement(); err != nil {
 		return err
 	}
 	if w.full || w.stepNo%sweepEvery == 0 {
@@ -313,6 +317,52 @@ func (w *World) checkSettled() error {
 					return fmt.Errorf("liveness: volume %016x of %s/%d is still %s after the faults stopped", uint64(v.ID), b, s, v.State)
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// checkPlacement: a volume's replicas span three nodes, unless its owner raised
+// degraded-placement (fewer than three nodes had eligible disks when it was
+// opened, e.g. one was being killed). Each volume is checked once.
+func (w *World) checkPlacement() error {
+	ctx := context.Background()
+	for _, b := range w.buckets {
+		bk, err := w.cat.GetBucket(ctx, b)
+		if err != nil {
+			continue
+		}
+		for s := range bk.Shards {
+			vols, err := w.cat.ListShardVolumes(ctx, b, s)
+			if err != nil {
+				return err
+			}
+			for _, v := range vols {
+				if w.placeChecked[v.ID] {
+					continue
+				}
+				w.placeChecked[v.ID] = true
+				nodes := map[byte]bool{}
+				for _, r := range v.Replicas {
+					nodes[r.Disk[0]] = true // sim disk IDs start with the node index + 1
+				}
+				if len(nodes) >= 3 {
+					continue
+				}
+				owner := w.nodeByID(v.ID.Node())
+				if owner == nil || owner.alarm.count(node.AlarmDegradedPlacement) == 0 {
+					return fmt.Errorf("placement: volume %016x spans %d node(s) and its owner never raised degraded-placement", uint64(v.ID), len(nodes))
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (w *World) nodeByID(id catalogue.NodeID) *simNode {
+	for _, sn := range w.nodes {
+		if sn.id == id {
+			return sn
 		}
 	}
 	return nil

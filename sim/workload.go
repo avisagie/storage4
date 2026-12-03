@@ -232,12 +232,18 @@ func (w *World) restart(sn *simNode, afterKill bool) error {
 // the restart invariants (6).
 func (w *World) crashNode() error {
 	sn := w.nodes[w.rng.IntN(len(w.nodes))]
-	if w.rng.IntN(2) == 0 {
+	// Modes: 0 kill at rest; 1 crash mid-append while sn owns the writes; 2
+	// crash mid-append while sn only hosts replicas of other owners' writes
+	// (a replica host dying during an append, docs/replication.md §9).
+	switch mode := w.rng.IntN(3); mode {
+	case 1, 2:
 		d := w.rng.IntN(len(sn.flts))
 		sn.flts[d].SetInjector(disk.CrashAt(1+w.rng.IntN(25), w.rng.IntN(2) == 0, func(op disk.Op) bool { return op.Kind.Mutating() }))
-		for range 1 + w.rng.IntN(3) {
+		w.note("ARM crash node=%s disk=%d mode=%d", sn.name, d, mode)
+		for range 1 + w.rng.IntN(4) {
 			b, name := w.pickName()
-			if w.ownerOf(b, name) != sn.idx {
+			owner := w.ownerOf(b, name)
+			if (mode == 1 && owner != sn.idx) || (mode == 2 && owner == sn.idx) {
 				continue
 			}
 			if err := w.put(b, name, w.content()); err != nil {

@@ -614,7 +614,7 @@ func (sh *shard) lookupExcluding(ctx context.Context, name string, excl exclusio
 			switch {
 			case err == nil:
 				return f, false, nil
-			case errors.Is(err, errNoIntactReplica):
+			case errors.Is(err, errNoIntactReplica), errors.Is(err, errBudget):
 				return nil, false, err
 			}
 			sh.unreadable()
@@ -654,6 +654,9 @@ func (sh *shard) readOpen(ov *openVolume, loc volume.Locator, name string, excl 
 			continue
 		}
 		h, release, err := r.readHead(sh.bucket, ov.id, loc, name)
+		if errors.Is(err, errBudget) {
+			return nil, err // busy, not unreadable
+		}
 		if err != nil {
 			lastErr = err
 			continue
@@ -719,6 +722,9 @@ func (sh *shard) lookupSealed(v catalogue.Volume, name string, excl exclusions) 
 				continue
 			}
 			h, release, err := n.remoteReadHead(ctx, host, rep.Disk, sh.bucket, uint64(v.ID), loc, name)
+			if errors.Is(err, errBudget) {
+				return nil, false, err // busy, not unreadable
+			}
 			if err != nil {
 				continue
 			}

@@ -329,3 +329,43 @@ func TestKnownEmptyFailedCreateDoesNotBlockReads(t *testing.T) {
 		t.Fatalf("read past a known-empty unsealed volume: %d %q", code, got)
 	}
 }
+
+// A remote read holds the whole record in memory, so it is reserved from the
+// request memory budget and given back on release.
+func TestRemoteReadUsesTheMemoryBudget(t *testing.T) {
+	c := newCluster(t, 3)
+	r := c.remote(t, 1, 0x00010000000000f1)
+	locs, err := r.append([]volume.Entry{entry("m/1", "payload")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := c.nodes[0]
+	ctx := context.Background()
+	h, release, err := n.remoteReadHead(ctx, r.host, r.id, "bk", r.vol, locs[0], "m/1")
+	if err != nil || payloadOf(t, h) != "payload" {
+		t.Fatalf("read: %v", err)
+	}
+	if got := n.budget.inUse(); got != int64(locs[0].Len) {
+		t.Fatalf("budget in use %d while the record is held, want %d", got, locs[0].Len)
+	}
+	release()
+	release() // idempotent
+	if got := n.budget.inUse(); got != 0 {
+		t.Fatalf("budget not given back: %d", got)
+	}
+	// A full budget refuses the read (503 upstream) without fetching it.
+	if !n.budget.tryAcquire(n.cfg.MemoryBudget) {
+		t.Fatal("could not fill the budget")
+	}
+	if _, _, err := n.remoteReadHead(ctx, r.host, r.id, "bk", r.vol, locs[0], "m/1"); !errors.Is(err, errBudget) {
+		t.Fatalf("full budget: %v", err)
+	}
+	n.budget.release(n.cfg.MemoryBudget)
+	// A failed read gives the reservation back.
+	if _, _, err := n.remoteReadHead(ctx, r.host, r.id, "bk", r.vol, locs[0], "m/other"); err == nil {
+		t.Fatal("wrong name accepted")
+	}
+	if got := n.budget.inUse(); got != 0 {
+		t.Fatalf("budget leaked on a failed read: %d", got)
+	}
+}

@@ -243,6 +243,10 @@ type Volumes interface {
 	// ListDiskVolumes returns the volumes with a replica on the disk, in any
 	// bucket state, ordered by volume ID (reconcile, GC, scan verify).
 	ListDiskVolumes(ctx context.Context, disk DiskID) ([]Volume, error)
+	// ListNodeUnsealedVolumes returns the volumes owned by node (the node part
+	// of the volume ID) that are open or sealing, in any bucket state,
+	// ordered by volume ID: what a restarting node must recover.
+	ListNodeUnsealedVolumes(ctx context.Context, node NodeID) ([]Volume, error)
 	// SetReplicaState is not lease-gated: the owner (seal on failure) and
 	// admin (repair) both use it. ErrVolumeNotFound, ErrReplicaNotFound.
 	SetReplicaState(ctx context.Context, id VolumeID, disk DiskID, s ReplicaState) error

@@ -179,3 +179,9 @@ New/extended checks: replicas of every volume are on distinct nodes whenever thr
 - Done 2026-12-03 (human request): lookups skip unsealed volumes known to be empty: a volume whose creation failed in this process before any append was sent cannot hold a record on any replica. Kept in memory (`knownEmpty`), dropped when the volume is seen sealed; after a restart such a volume is unknown again and makes lookups uncertain until recovered. Test `TestKnownEmptyFailedCreateDoesNotBlockReads` (fails with 503 without the skip).
 - Approved 2026-12-03 (human): the gated `recoverAll` change (find owned unsealed volumes by listing every shard of every bucket; a catalogue query to make it cheap stays an open item).
 - Approved 2026-12-03 (human): all gated items of step 4 (unreachable replica marked failed when another sealed; deferred recovery; `ReplicaTimeout` in the HTTP transport). 7c is reviewed.
+
+**7c open items closed (2026-12-03).**
+- `Catalogue.ListNodeUnsealedVolumes(node)` (interface change approved by the human; mem and SQL implementations, contract test `NodeUnsealed`): `recoverAll` finds the node's own open or sealing volumes directly instead of listing every shard.
+- Remote reads reserve the record's length from the request memory budget before fetching it and give it back on release (idempotent) or on failure; a full budget answers `503` (busy), not "unreadable". Test `TestRemoteReadUsesTheMemoryBudget`.
+- Simulator: placement check (a volume spans three nodes unless its owner raised `degraded-placement`; each sim node records its alarms), with a negative test; crash event mode 2 (a replica host crashes mid-append while it only hosts other owners' writes) next to mode 1 (owner crashes mid-append).
+

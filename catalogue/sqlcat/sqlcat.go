@@ -625,6 +625,16 @@ func (c *Catalogue) ListDiskVolumes(ctx context.Context, disk catalogue.DiskID) 
 		disk.String())
 }
 
+func (c *Catalogue) ListNodeUnsealedVolumes(ctx context.Context, node catalogue.NodeID) ([]catalogue.Volume, error) {
+	// Volume IDs are 16 lower-case hex digits; the first 4 are the node.
+	prefix := fmt.Sprintf("%04x%%", uint16(node))
+	return c.listVolumes(ctx,
+		"SELECT "+volumeCols+" FROM volumes WHERE volume_id LIKE ? AND state <> 'sealed' ORDER BY volume_id",
+		"SELECT r.volume_id, r.disk_id, r.state FROM volume_replicas r JOIN volumes v ON v.volume_id = r.volume_id "+
+			"WHERE v.volume_id LIKE ? AND v.state <> 'sealed' ORDER BY r.volume_id, r.disk_id",
+		prefix)
+}
+
 func (c *Catalogue) SetReplicaState(ctx context.Context, id catalogue.VolumeID, disk catalogue.DiskID, s catalogue.ReplicaState) error {
 	if s != catalogue.ReplicaOK && s != catalogue.ReplicaFailed && s != catalogue.ReplicaLost {
 		return catalogue.ErrInvalidArgument

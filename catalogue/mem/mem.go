@@ -452,6 +452,22 @@ func (c *Catalogue) ListDiskVolumes(ctx context.Context, disk catalogue.DiskID) 
 	return out, nil
 }
 
+func (c *Catalogue) ListNodeUnsealedVolumes(ctx context.Context, node catalogue.NodeID) ([]catalogue.Volume, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []catalogue.Volume
+	for _, r := range c.volumes {
+		if r.v.ID.Node() == node && r.v.State != catalogue.VolumeSealed {
+			out = append(out, c.snapshot(r))
+		}
+	}
+	slices.SortFunc(out, func(a, b catalogue.Volume) int { return cmp.Compare(a.ID, b.ID) })
+	return out, nil
+}
+
 func (c *Catalogue) SetReplicaState(ctx context.Context, id catalogue.VolumeID, disk catalogue.DiskID, s catalogue.ReplicaState) error {
 	if err := ctx.Err(); err != nil {
 		return err
