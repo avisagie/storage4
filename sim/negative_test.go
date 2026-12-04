@@ -9,6 +9,7 @@ import (
 
 	"storage4/catalogue"
 	"storage4/disk"
+	"storage4/node"
 	"storage4/volume"
 )
 
@@ -268,4 +269,28 @@ func TestPlacementCheckFires(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantErr(t, w.checkPlacement(), "placement")
+}
+
+// Invariant 14 (fenced before the new owner writes). A missing fence cannot
+// be produced from outside the node, so the decision is fed a shard directly:
+// node 1's volume still open on all its replicas next to node 2's new one
+// fires; one closed replica (the fence) passes. Checked against the node with
+// the fence disabled: seed 3 fails with invariant 14 (2026-12-04).
+func TestFenceCheckFires(t *testing.T) {
+	d := func(n, i byte) catalogue.DiskID { return catalogue.DiskID{n, i} }
+	old := catalogue.Volume{ID: catalogue.VolumeID(1<<48 | 1), State: catalogue.VolumeOpen,
+		Replicas: []catalogue.Replica{{Disk: d(1, 1)}, {Disk: d(2, 1)}, {Disk: d(3, 1)}}}
+	newer := catalogue.Volume{ID: catalogue.VolumeID(2<<48 | 1), State: catalogue.VolumeOpen,
+		Replicas: []catalogue.Replica{{Disk: d(2, 2)}, {Disk: d(1, 2)}, {Disk: d(3, 2)}}}
+	vols := []catalogue.Volume{newer, old}
+	open := map[uint64]bool{uint64(old.ID): true, uint64(newer.ID): true}
+	hosted := map[node.DebugReplica]bool{
+		{Volume: uint64(old.ID), Disk: d(2, 1)}: true, {Volume: uint64(old.ID), Disk: d(3, 1)}: true,
+		{Volume: uint64(newer.ID), Disk: d(1, 2)}: true, {Volume: uint64(newer.ID), Disk: d(3, 2)}: true,
+	}
+	wantErr(t, unfenced("bk0", 0, vols, open, hosted), "invariant 14")
+	delete(hosted, node.DebugReplica{Volume: uint64(old.ID), Disk: d(3, 1)}) // the fence
+	if err := unfenced("bk0", 0, vols, open, hosted); err != nil {
+		t.Fatal(err)
+	}
 }

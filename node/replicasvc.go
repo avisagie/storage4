@@ -85,6 +85,17 @@ func (h *hostRegistry) take(k hostKey) *hosted {
 	return r
 }
 
+// keys lists the open entries (DebugState).
+func (h *hostRegistry) keys() []hostKey {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]hostKey, 0, len(h.m))
+	for k := range h.m {
+		out = append(out, k)
+	}
+	return out
+}
+
 // closeAll drops every hosted writer (Stop).
 func (h *hostRegistry) closeAll() {
 	h.mu.Lock()

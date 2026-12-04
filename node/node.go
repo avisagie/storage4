@@ -296,7 +296,7 @@ func (n *Node) recoverAll(ctx context.Context) error {
 		sh := n.shardOf(b, k.shard)
 		sh.mu.Lock()
 		err = sh.acquireLocked(ctx)
-		if err == nil {
+		if err == nil && sh.idleLocked() {
 			err = sh.releaseLocked(ctx)
 		}
 		sh.mu.Unlock()
@@ -319,7 +319,7 @@ func (n *Node) recoverAll(ctx context.Context) error {
 			// back.
 			n.d.Logger.Warn("volume recovery deferred", "err", err.Error())
 			sh.mu.Lock()
-			if sh.leased && sh.open == nil && len(sh.pending) == 0 {
+			if sh.idleLocked() {
 				_ = sh.releaseLocked(ctx)
 			}
 			sh.mu.Unlock()
@@ -545,6 +545,7 @@ func (n *Node) maintain() {
 
 func (n *Node) tick(ctx context.Context) {
 	n.retryDeferred(ctx)
+	n.finishTakeovers(ctx)
 	now := n.d.Clock.Now()
 	n.mu.Lock()
 	shards := make([]*shard, 0, len(n.shards))
@@ -560,7 +561,7 @@ func (n *Node) tick(ctx context.Context) {
 				_ = sh.sealOpenLocked(ctx, ov, "idle")
 			}
 			switch {
-			case sh.leased && sh.open == nil && len(sh.pending) == 0:
+			case sh.idleLocked():
 				_ = sh.releaseLocked(ctx) // idle shards give their lease back
 			case sh.leased && !now.Before(sh.renewedAt.Add(n.cfg.LeaseTTL/3)):
 				if err := n.d.Catalogue.RenewShard(ctx, sh.lease); err == nil {
@@ -902,7 +903,7 @@ func (n *Node) retryDeferred(ctx context.Context) {
 				// done once none is left unsealed (docs/handover.md §6).
 				done = !n.unsealedIn(ctx, k)
 			}
-			if sh.leased && sh.open == nil && len(sh.pending) == 0 {
+			if sh.idleLocked() {
 				_ = sh.releaseLocked(ctx)
 			}
 			sh.mu.Unlock()
@@ -938,4 +939,98 @@ func (n *Node) advertisedAddr() string {
 		return n.cfg.Addr
 	}
 	return n.cfg.ListenAddr
+}
+
+// fenceVolume is phase A for one volume of another node (docs/handover.md
+// §4): BeginSeal bumps the epoch under the lease, then every replica is
+// closed: a hosted one on this node directly, a remote one with the close
+// verb. A closed replica refuses every later append, cannot be re-created
+// (create on an existing file fails) and is forgotten by a host restart, so
+// the fence holds. It succeeds when at least one replica not on the previous
+// owner's own disks confirmed;
+// unreachable ones are left alone (whatever they take later was never
+// acknowledged; phase B cuts it off or marks them failed). sealed reports a
+// volume someone already sealed: nothing to fence or finish.
+func (n *Node) fenceVolume(ctx context.Context, l catalogue.Lease, v catalogue.Volume) (sealed bool, err error) {
+	if _, err := n.d.Catalogue.BeginSeal(ctx, l, v.ID); err != nil {
+		if errors.Is(err, catalogue.ErrVolumeSealed) {
+			return true, nil
+		}
+		return false, err
+	}
+	id := uint64(v.ID)
+	fenced := 0
+	for _, cr := range v.Replicas { // every state: a "failed" replica may still be open at its host
+		if n.byID[cr.Disk] != nil {
+			n.hostClose(hostKey{cr.Disk, id})
+			fenced++
+			continue
+		}
+		host, ok := n.diskHost(ctx, cr.Disk)
+		if !ok || n.d.Transport == nil {
+			continue
+		}
+		// A replica on the previous owner's own disk is written by the owner
+		// directly, not through its replica service: the host's "closed"
+		// answer does not stop it, so it never counts as the fence (sim seed
+		// 3036, 2026-12-04: every replica on a zombie owner's disks).
+		if n.remoteClose(ctx, host, cr.Disk, v.Bucket, id) == nil && host != v.ID.Node() {
+			fenced++
+		}
+	}
+	if fenced == 0 {
+		n.d.Alarms.Raise(AlarmReplicaUnavailable, Critical, "no replica of a previous owner's volume could be fenced")
+		return false, fmt.Errorf("fence: %w", errReplicasUnreachable)
+	}
+	n.cnt.volumesFenced.Add(1)
+	return false, nil
+}
+
+// finishTakeovers is phase B (docs/handover.md §4): every fenced volume of a
+// leased shard is sealed at the minimum over its replicas and indexed, outside
+// the shard lock, so writes to the shard's new volume go on meanwhile. Every
+// catalogue call in recoverVolume is lease-gated: if the lease moved, the next
+// holder repeats both phases. Only tick calls it, so one phase B runs per
+// volume at a time.
+func (n *Node) finishTakeovers(ctx context.Context) {
+	n.mu.Lock()
+	shards := make([]*shard, 0, len(n.shards))
+	for _, sh := range n.shards {
+		shards = append(shards, sh)
+	}
+	n.mu.Unlock()
+	for _, sh := range shards {
+		sh.mu.Lock()
+		if !sh.leased || len(sh.fenced) == 0 {
+			sh.mu.Unlock()
+			continue
+		}
+		l := sh.lease
+		var todo []catalogue.Volume
+		for _, v := range sh.foreign {
+			if sh.fenced[v.ID] {
+				todo = append(todo, v)
+			}
+		}
+		sh.mu.Unlock()
+		var done []catalogue.VolumeID
+		for _, v := range todo {
+			if err := n.recoverVolume(ctx, l, v); err != nil {
+				n.d.Logger.Warn("takeover seal incomplete", "err", err.Error())
+				continue
+			}
+			done = append(done, v.ID)
+		}
+		if len(done) == 0 {
+			continue
+		}
+		sh.mu.Lock()
+		if sh.leased && sh.lease == l {
+			for _, id := range done {
+				delete(sh.fenced, id)
+			}
+			_ = sh.refreshLocked(ctx)
+		}
+		sh.mu.Unlock()
+	}
 }

@@ -415,6 +415,12 @@ func (w *World) catalogueCut() error {
 			if err != nil {
 				return err
 			}
+			// The cut node is a zombie owner: a takeover must fence its
+			// volume before writing. The overlap ends when the cut does (the
+			// zombie learns the lease is lost), so check it now.
+			if err := w.checkFenced(); err != nil {
+				return err
+			}
 		}
 	}
 	sn.cat.cut.Store(false)

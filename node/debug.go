@@ -1,8 +1,11 @@
 package node
 
 import (
+	"bytes"
+	"cmp"
 	"fmt"
 	"slices"
+	"storage4/catalogue"
 )
 
 // DebugVolume describes one open volume for tests and the simulator.
@@ -29,6 +32,16 @@ type DebugState struct {
 	// DeferredShards are "bucket/shard" keys whose leftover volumes could
 	// not be recovered at Start (replicas unreachable); tick retries them.
 	DeferredShards []string
+	// Hosted are the replicas this node's replica service holds open for
+	// appends on behalf of an owner (closed, sealed or forgotten ones refuse
+	// appends: the fence of docs/handover.md §4). Sorted.
+	Hosted []DebugReplica
+}
+
+// DebugReplica names one replica: a volume on a disk.
+type DebugReplica struct {
+	Volume uint64
+	Disk   catalogue.DiskID
 }
 
 // DebugState returns the snapshot.
@@ -47,6 +60,15 @@ func (n *Node) DebugState() DebugState {
 	}
 	n.deferMu.Unlock()
 	slices.Sort(st.DeferredShards)
+	for _, k := range n.hosted.keys() {
+		st.Hosted = append(st.Hosted, DebugReplica{Volume: k.vol, Disk: k.disk})
+	}
+	slices.SortFunc(st.Hosted, func(a, b DebugReplica) int {
+		if c := cmp.Compare(a.Volume, b.Volume); c != 0 {
+			return c
+		}
+		return bytes.Compare(a.Disk[:], b.Disk[:])
+	})
 	slices.SortFunc(st.OpenVolumes, func(a, b DebugVolume) int {
 		switch {
 		case a.ID < b.ID:

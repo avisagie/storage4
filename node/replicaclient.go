@@ -328,3 +328,17 @@ func (s *suspectDisks) suspect(id catalogue.DiskID, now time.Time) bool {
 	defer s.mu.Unlock()
 	return now.Before(s.m[id])
 }
+
+// remoteClose closes a replica at its host (the fence of a takeover,
+// docs/handover.md §4). nil means the host answered: the replica refuses
+// appends from now on (closed now, or already unknown to its host).
+func (n *Node) remoteClose(ctx context.Context, host catalogue.NodeID, id catalogue.DiskID, bucket string, vol uint64) error {
+	status, _, err := n.replicaCall(ctx, host, "close", id, bucket, vol, nil, nil)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return statusErr("close", status)
+	}
+	return nil
+}

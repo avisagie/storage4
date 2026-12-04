@@ -87,6 +87,14 @@ type shard struct {
 	// serves the shard without its lease takes the lease over and recovers
 	// the volume (docs/handover.md §3).
 	orphans []catalogue.NodeID
+	// foreign: unsealed volumes of other nodes (see refreshLocked). While the
+	// lease is held, the shard opens no volume of its own until each of them
+	// is fenced (docs/handover.md §4, phase A).
+	foreign []catalogue.Volume
+	// fenced: foreign volumes fenced under the current lease and waiting for
+	// phase B (seal and index, from tick). The shard keeps its lease while
+	// any is left. Cleared when the lease goes: the next holder fences again.
+	fenced map[catalogue.VolumeID]bool
 }
 
 // loadLocked reads the shard's volumes once.
@@ -133,6 +141,7 @@ func (sh *shard) refreshLocked(ctx context.Context) error {
 	}
 	sh.unknown = sh.unknown[:0]
 	sh.orphans = sh.orphans[:0]
+	sh.foreign = sh.foreign[:0]
 	for _, v := range vols {
 		switch {
 		case v.State == catalogue.VolumeSealed:
@@ -142,6 +151,7 @@ func (sh *shard) refreshLocked(ctx context.Context) error {
 		}
 		if v.State != catalogue.VolumeSealed && v.ID.Node() != sh.n.nodeID {
 			sh.orphans = append(sh.orphans, v.ID.Node())
+			sh.foreign = append(sh.foreign, v)
 		}
 	}
 	sh.loaded = true
@@ -200,6 +210,13 @@ func (sh *shard) renewedLocked(now time.Time) {
 func (sh *shard) unleasedLocked() {
 	sh.leased = false
 	sh.leaseUntil.Store(0)
+	sh.fenced = nil
+}
+
+// idleLocked reports whether a held lease can be given back: nothing open,
+// nothing pending, no fenced volume waiting for phase B.
+func (sh *shard) idleLocked() bool {
+	return sh.leased && sh.open == nil && len(sh.pending) == 0 && len(sh.fenced) == 0
 }
 
 // leaseValid reports whether this node may act as the shard's owner at now:
@@ -236,6 +253,13 @@ func (sh *shard) confirmLeaseLocked(ctx context.Context) error {
 // writers are closed without sealing (the catalogue fence is gone); the next
 // lease holder, possibly this node again, seals it.
 func (sh *shard) dropLeaseLocked() {
+	if sh.open != nil {
+		// The abandoned volume stays unsealed. Another node may not be able
+		// to fence it (every replica on this node's disks): this node retries
+		// its recovery from tick, under a fresh lease, or waits while the
+		// holder recovers it (sim seed 875, 2026-12-04).
+		sh.n.deferRecovery(shardKey{sh.bucket, sh.idx})
+	}
 	sh.abandonLocked()
 	sh.n.d.Alarms.Raise(AlarmShardLeaseLost, Warning, "shard lease lost; open volume abandoned until the next lease")
 }
@@ -255,8 +279,10 @@ func (sh *shard) abandonLocked() {
 	sh.unleasedLocked()
 }
 
-// recoverLeftoversLocked seals every volume of this shard that is not sealed
-// and has no live writer here (a previous run of this node, a failed seal).
+// recoverLeftoversLocked deals with every volume of this shard that is not
+// sealed and has no live writer here. This node's own (a previous run, a
+// failed seal or create) are recovered at once. Other nodes' volumes are
+// fenced (phase A) and sealed later from tick (phase B; docs/handover.md §4).
 func (sh *shard) recoverLeftoversLocked(ctx context.Context) error {
 	vols, err := sh.n.d.Catalogue.ListShardVolumes(ctx, sh.bucket, sh.idx)
 	if err != nil {
@@ -271,15 +297,51 @@ func (sh *shard) recoverLeftoversLocked(ctx context.Context) error {
 	// unsealed (simulator seed 361, 2026-12-04). The first error is returned.
 	var first error
 	for _, v := range vols {
-		if v.State == catalogue.VolumeSealed || (sh.open != nil && sh.open.vol.ID == v.ID) || pending[v.ID] {
+		if v.State == catalogue.VolumeSealed || (sh.open != nil && sh.open.vol.ID == v.ID) || pending[v.ID] ||
+			v.ID.Node() != sh.n.nodeID {
 			continue
 		}
 		if err := sh.n.recoverVolume(ctx, sh.lease, v); err != nil && first == nil {
 			first = fmt.Errorf("recover volume: %w", err)
 		}
 	}
-	if err := sh.refreshLocked(ctx); err != nil && first == nil {
+	if err := sh.refreshLocked(ctx); err != nil {
+		if first == nil {
+			first = err
+		}
+		return first
+	}
+	if err := sh.fenceForeignLocked(ctx); err != nil && first == nil {
 		first = err
+	}
+	return first
+}
+
+// fenceForeignLocked is phase A of a takeover (docs/handover.md §4) for every
+// unsealed volume of another node not yet fenced under this lease: bump its
+// epoch and close every replica it reaches. Once one replica refuses appends
+// the previous writer can never acknowledge again (all-replica ack), so the
+// shard may write. Fenced volumes wait for phase B (tick). If a volume cannot
+// be fenced (no replica reachable), the shard writes nothing: the error says
+// so, and the caller answers 503.
+func (sh *shard) fenceForeignLocked(ctx context.Context) error {
+	var first error
+	for _, v := range sh.foreign {
+		if sh.fenced[v.ID] {
+			continue
+		}
+		sealed, err := sh.n.fenceVolume(ctx, sh.lease, v)
+		switch {
+		case err != nil:
+			if first == nil {
+				first = fmt.Errorf("fence volume: %w", err)
+			}
+		case !sealed:
+			if sh.fenced == nil {
+				sh.fenced = map[catalogue.VolumeID]bool{}
+			}
+			sh.fenced[v.ID] = true
+		}
 	}
 	return first
 }
@@ -325,6 +387,12 @@ func (sh *shard) writable(ctx context.Context) (*openVolume, error) {
 		return nil, err
 	}
 	if sh.open == nil {
+		// Fenced before the new owner writes (CLAUDE.md, handover): a fence
+		// that failed when the lease was taken is retried here, and nothing
+		// is opened while one is missing.
+		if err := sh.fenceForeignLocked(ctx); err != nil {
+			return nil, err
+		}
 		ov, err := sh.openNewLocked(ctx)
 		if err != nil {
 			return nil, err

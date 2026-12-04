@@ -197,10 +197,11 @@ func TestStoppedOwnerShardMovesOn(t *testing.T) {
 	}
 }
 
-// A dead owner's shard is taken over (docs/handover.md §3): once its lease
-// and its node liveness ran out, the next node that serves the shard takes
-// the lease, seals the dead owner's open volume at the minimum over the
-// replicas it reaches, and serves reads and writes. Replaces the 7c test
+// A dead owner's shard is taken over (docs/handover.md §3, §4): once its
+// lease and its node liveness ran out, the next node that serves the shard
+// takes the lease and fences the dead owner's open volume (phase A). Writes go
+// on at once in a new volume; names only the old volume can answer read 503
+// until tick seals and indexes it (phase B), then 200. Replaces the 7c test
 // "dead owner with an open volume is unavailable until it returns" (approved
 // design change, 2026-12-03).
 func TestDeadOwnerShardIsTakenOver(t *testing.T) {
@@ -208,7 +209,13 @@ func TestDeadOwnerShardIsTakenOver(t *testing.T) {
 	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("data")); code != 201 {
 		t.Fatal(code)
 	}
+	if code, _ := c.do(0, "PUT", "/b/bk/dir/b", []byte("old b")); code != 201 {
+		t.Fatal(code)
+	}
 	o := c.owner("bk", "dir/a")
+	if c.owner("bk", "dir/b") != o {
+		t.Skip("names in different shards") // one shard per bucket by default
+	}
 	other, third := (o+1)%3, (o+2)%3
 	ctx := context.Background()
 	b, _ := c.cat.GetBucket(ctx, "bk")
@@ -219,36 +226,208 @@ func TestDeadOwnerShardIsTakenOver(t *testing.T) {
 	_ = c.nodes[o].Stop(context.Background())
 	c.nodes[o] = nil
 	c.clk.Advance(31 * time.Second) // lease and node liveness expire
+	eventually(t, "survivors live again", func() bool {
+		live, err := c.cat.LiveNodes(ctx)
+		return err == nil && len(live) == 2
+	})
 
-	if code, got := c.do(other, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "data" {
-		t.Fatalf("read after takeover: %d %q", code, got)
+	// Phase A: the read takes the shard over and fences the old volume; it
+	// cannot answer from it yet.
+	if code, _ := c.do(other, "GET", "/b/bk/dir/a", nil); code != 503 {
+		t.Fatalf("read before phase B: %d, want 503", code)
+	}
+	if h := c.owner("bk", "dir/a"); h != other {
+		t.Fatalf("lease holder %d, want %d", h, other)
+	}
+	if n := c.nodes[other].Metrics().Snapshot().Counters["volumes_fenced"]; n != 1 {
+		t.Fatalf("volumes_fenced = %d, want 1", n)
+	}
+	// Writes do not wait for phase B.
+	if code, body := c.do(third, "PUT", "/b/bk/dir/b", []byte("newer")); code != 201 {
+		t.Fatalf("write before phase B: %d %q", code, body)
+	}
+	if code, got := c.do(third, "GET", "/b/bk/dir/b", nil); code != 200 || string(got) != "newer" {
+		t.Fatalf("new write read back: %d %q", code, got)
 	}
 	vols, err := c.cat.ListShardVolumes(ctx, "bk", int(s))
 	if err != nil {
 		t.Fatal(err)
 	}
+	old := 0
 	for _, v := range vols {
-		if v.State != catalogue.VolumeSealed {
-			t.Fatalf("dead owner's volume %v is %s after the takeover", v.ID, v.State)
+		if v.ID.Node() == c.ids[o] && v.State != catalogue.VolumeSealed {
+			old++
 		}
 	}
-	// The clock jumped past NodeTTL at once: wait for the surviving nodes'
-	// next heartbeats (they run on their own tick) before placing replicas.
-	eventually(t, "survivors live again", func() bool {
-		live, err := c.cat.LiveNodes(ctx)
-		return err == nil && len(live) == 2
-	})
-	if code, body := c.do(third, "PUT", "/b/bk/dir/a", []byte("newer")); code != 201 {
-		t.Fatalf("write after takeover: %d %q", code, body)
+	if old != 1 {
+		t.Fatalf("want the old volume still unsealed before phase B, got %d", old)
 	}
-	if h := c.owner("bk", "dir/a"); h == o {
-		t.Fatal("the dead node still holds the lease")
+
+	// Phase B (tick): sealed at the acknowledged length, readable again.
+	eventually(t, "phase B to seal the old volume", func() bool {
+		c.clk.Advance(time.Second)
+		vols, err := c.cat.ListShardVolumes(ctx, "bk", int(s))
+		if err != nil {
+			return false
+		}
+		for _, v := range vols {
+			if v.ID.Node() == c.ids[o] && v.State != catalogue.VolumeSealed {
+				return false
+			}
+		}
+		return true
+	})
+	if code, got := c.do(other, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "data" {
+		t.Fatalf("read after phase B: %d %q", code, got)
+	}
+	if code, got := c.do(other, "GET", "/b/bk/dir/b", nil); code != 200 || string(got) != "newer" {
+		t.Fatalf("newest version after phase B: %d %q", code, got)
 	}
 	// The old owner returns: it does not resume anything and serves the
 	// newest version through the new holder.
 	c.start(o)
-	if code, got := c.do(o, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "newer" {
+	if code, got := c.do(o, "GET", "/b/bk/dir/b", nil); code != 200 || string(got) != "newer" {
 		t.Fatalf("read via the returned owner: %d %q", code, got)
+	}
+}
+
+// Fenced before the new owner writes (CLAUDE.md, handover; docs/handover.md
+// §4): while the dead owner's volume cannot be fenced, the shard opens no
+// volume, also on later requests once the lease is already held.
+func TestNoWriteBeforeFence(t *testing.T) {
+	c := newCluster(t, 3)
+	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("data")); code != 201 {
+		t.Fatal(code)
+	}
+	o := c.owner("bk", "dir/a")
+	other, third := (o+1)%3, (o+2)%3
+	ctx := context.Background()
+	// Both survivors: the PUT goes to whichever the allocation picks.
+	fc := &flakyCat{Catalogue: c.cat}
+	c.stop(other)
+	c.stop(third)
+	c.catFor = map[int]catalogue.Catalogue{other: fc, third: fc}
+	c.start(other)
+	c.start(third)
+	c.nodes[o].d.Catalogue = &deadCat{c.cat}
+	_ = c.nodes[o].Stop(context.Background())
+	c.nodes[o] = nil
+	c.clk.Advance(31 * time.Second)
+	eventually(t, "survivors live again", func() bool {
+		c.clk.Advance(time.Second) // the restarted nodes' timers may not have been set at the jump
+		live, err := c.cat.LiveNodes(ctx)
+		return err == nil && len(live) == 2
+	})
+
+	fc.failBegin.Store(true) // no fence possible
+	for i := range 2 {       // the second attempt finds the lease already held
+		if code, _ := c.do(other, "PUT", "/b/bk/dir/b", []byte("new")); code != 503 {
+			t.Fatalf("PUT %d without a fence: %d, want 503", i, code)
+		}
+	}
+	if h := c.owner("bk", "dir/b"); h != other && h != third {
+		t.Fatalf("lease holder %d, want a survivor", h)
+	}
+	b, _ := c.cat.GetBucket(ctx, "bk")
+	s, _ := names.Shard("dir/b", uint32(b.Shards))
+	vols, err := c.cat.ListShardVolumes(ctx, "bk", int(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range vols {
+		if v.ID.Node() != c.ids[o] {
+			t.Fatalf("volume %v opened before the fence", v.ID)
+		}
+	}
+	fc.failBegin.Store(false)
+	if code, body := c.do(other, "PUT", "/b/bk/dir/b", []byte("new")); code != 201 {
+		t.Fatalf("PUT once fenced: %d %q", code, body)
+	}
+}
+
+// A replica on the previous owner's own disk is written by the owner
+// directly, so its host answering "closed" is no fence. A zombie owner (alive,
+// catalogue cut) whose volume sits entirely on its own disks (degraded
+// placement) cannot be fenced: the shard answers 503 rather than write next
+// to it (sim seed 3036, 2026-12-04).
+func TestOwnDiskCloseIsNoFence(t *testing.T) {
+	c := newCluster(t, 3)
+	cc := &cutCatalogue{Catalogue: c.cat}
+	t.Cleanup(func() { cc.cut.Store(false) }) // before the cluster stops (LIFO)
+	c.stop(0)
+	c.catFor = map[int]catalogue.Catalogue{0: cc}
+	c.start(0)
+	// Cut off from its peers, node 0 places a volume on its own disks only.
+	c.net.Cut(c.ids[0], c.ids[1])
+	c.net.Cut(c.ids[0], c.ids[2])
+	stored := false
+	for range 4 {
+		if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("zombie")); code == 201 {
+			stored = true
+			break
+		}
+	}
+	if !stored {
+		t.Fatal("node 0 never stored")
+	}
+	ctx := context.Background()
+	b, _ := c.cat.GetBucket(ctx, "bk")
+	s, _ := names.Shard("dir/a", uint32(b.Shards))
+	var zombieVol catalogue.VolumeID
+	vols, _ := c.cat.ListShardVolumes(ctx, "bk", int(s))
+	for _, v := range vols {
+		if v.State == catalogue.VolumeOpen {
+			for _, r := range v.Replicas {
+				if r.Disk[0] != 1 {
+					t.Skipf("open volume has a replica on another node: %+v", v.Replicas)
+				}
+			}
+			zombieVol = v.ID
+		}
+	}
+	if zombieVol == 0 {
+		t.Fatal("no open volume on node 0")
+	}
+	// The failed creates before the all-local placement left leftovers and
+	// deferred the shard; let tick finish them, so that only the lease loss
+	// below can defer it again.
+	c.net.Heal()
+	eventually(t, "node 0's earlier leftovers recovered", func() bool {
+		c.clk.Advance(time.Second)
+		return len(c.nodes[0].DebugState().DeferredShards) == 0
+	})
+	// Node 0 becomes a zombie: running, reachable, catalogue cut.
+	cc.cut.Store(true)
+	c.clk.Advance(31 * time.Second)
+	eventually(t, "survivors live, node 0 not", func() bool {
+		c.clk.Advance(time.Second)
+		live, err := c.cat.LiveNodes(ctx)
+		return err == nil && len(live) == 2 && !isLive(live, c.ids[0])
+	})
+	if code, body := c.do(1, "PUT", "/b/bk/dir/b", []byte("new")); code != 503 {
+		t.Fatalf("PUT next to an unfenceable zombie volume: %d %q, want 503", code, body)
+	}
+	vols, _ = c.cat.ListShardVolumes(ctx, "bk", int(s))
+	for _, v := range vols {
+		if v.State == catalogue.VolumeOpen && v.ID != zombieVol {
+			t.Fatalf("volume %v opened next to the zombie's", v.ID)
+		}
+	}
+	// The cut ends: node 0 learns its lease is lost and abandons the volume.
+	// Nobody else can fence it, so node 0 itself recovers it (sim seed 875).
+	cc.cut.Store(false)
+	eventually(t, "the zombie's volume to be sealed", func() bool {
+		c.clk.Advance(time.Second)
+		v, err := c.cat.GetVolume(ctx, zombieVol)
+		return err == nil && v.State == catalogue.VolumeSealed
+	})
+	eventually(t, "the shard to write again", func() bool {
+		c.clk.Advance(time.Second)
+		code, _ := c.do(1, "PUT", "/b/bk/dir/b", []byte("new"))
+		return code == 201 || code == 200
+	})
+	if code, got := c.do(1, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "zombie" {
+		t.Fatalf("the zombie's acknowledged write: %d %q", code, got)
 	}
 }
 
@@ -584,6 +763,12 @@ func TestLateForwardedRequestIsRefused(t *testing.T) {
 	if st, err := c.net.DeliverParked(0); err != nil || st != 503 {
 		t.Fatalf("late delivery: %d %v, want 503", st, err)
 	}
+	// The jump also outlasted node liveness: wait for the heartbeats, or the
+	// read would take the shard over from a running owner (a separate case).
+	eventually(t, "nodes live again", func() bool {
+		live, err := c.cat.LiveNodes(context.Background())
+		return err == nil && len(live) == 3
+	})
 	if code, got := c.do(from, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "three" {
 		t.Fatalf("latest after the late delivery: %d %q, want three", code, got)
 	}

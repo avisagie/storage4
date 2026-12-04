@@ -26,6 +26,9 @@ func (w *World) CheckAll() error {
 	if err := w.checkPlacement(); err != nil {
 		return err
 	}
+	if err := w.checkFenced(); err != nil {
+		return err
+	}
 	if w.full || w.stepNo%sweepEvery == 0 {
 		return w.sweep()
 	}
@@ -432,4 +435,72 @@ func (w *World) hasLiveReplica(v catalogue.Volume) bool {
 		}
 	}
 	return false
+}
+
+// checkFenced: invariant 14, "fenced before the new owner writes" (CLAUDE.md;
+// docs/handover.md §4). In one shard, no two volumes of different nodes may
+// both be writable: every replica open for appends (the owner's process has
+// the volume open, and every replica on another node is open in that host's
+// replica service). A fenced volume has at least one replica that refuses.
+// Two volumes of one node are the single-writer rule's concern (a pending
+// volume next to the open one), not handover's.
+func (w *World) checkFenced() error {
+	ctx := context.Background()
+	ownerOpen := map[uint64]bool{}
+	hosted := map[node.DebugReplica]bool{}
+	for _, sn := range w.nodes {
+		if sn.n == nil {
+			continue
+		}
+		st := sn.n.DebugState()
+		for _, v := range st.OpenVolumes {
+			ownerOpen[v.ID] = true
+		}
+		for _, r := range st.Hosted {
+			hosted[r] = true
+		}
+	}
+	for _, b := range w.buckets {
+		bk, err := w.cat.GetBucket(ctx, b)
+		if err != nil {
+			continue
+		}
+		for s := range bk.Shards {
+			vols, err := w.cat.ListShardVolumes(ctx, b, s)
+			if err != nil {
+				return err
+			}
+			if err := unfenced(b, s, vols, ownerOpen, hosted); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// unfenced is the decision of checkFenced for one shard (pure, so the
+// negative test can feed it a missing fence directly).
+func unfenced(bucket string, shard int, vols []catalogue.Volume, ownerOpen map[uint64]bool, hosted map[node.DebugReplica]bool) error {
+	writable := map[catalogue.NodeID]uint64{}
+	for _, v := range vols {
+		if v.State == catalogue.VolumeSealed || !ownerOpen[uint64(v.ID)] {
+			continue
+		}
+		all := true
+		for _, r := range v.Replicas {
+			if int(r.Disk[0]) == int(v.ID.Node()) {
+				continue // on the owner's own disk: open while the owner has it open
+			}
+			if !hosted[node.DebugReplica{Volume: uint64(v.ID), Disk: r.Disk}] {
+				all = false
+			}
+		}
+		if all {
+			writable[v.ID.Node()] = uint64(v.ID)
+		}
+	}
+	if len(writable) > 1 {
+		return fmt.Errorf("invariant 14: %s/%d has writable volumes of %d nodes %v (not fenced before the new owner wrote)", bucket, shard, len(writable), writable)
+	}
+	return nil
 }

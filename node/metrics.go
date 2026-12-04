@@ -25,6 +25,7 @@ type counters struct {
 	uncertainWrites                             atomic.Uint64 // PUTs whose latest version could not be read (stored without dedup)
 	leaseExpiredAcks                            atomic.Uint64 // batches not acknowledged because the lease ran out (docs/handover.md §5)
 	forwardExpired                              atomic.Uint64 // forwarded requests refused because their deadline passed
+	volumesFenced                               atomic.Uint64 // other nodes' volumes fenced by a takeover (docs/handover.md §4)
 }
 
 func (c *counters) snapshot() map[string]uint64 {
@@ -48,5 +49,6 @@ func (c *counters) snapshot() map[string]uint64 {
 		"uncertain_writes":   c.uncertainWrites.Load(),
 		"lease_expired_acks": c.leaseExpiredAcks.Load(),
 		"forward_expired":    c.forwardExpired.Load(),
+		"volumes_fenced":     c.volumesFenced.Load(),
 	}
 }
