@@ -3,10 +3,12 @@ package node
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,6 +33,9 @@ type cluster struct {
 	ids   []catalogue.NodeID
 	fss   [][]disk.FS
 	flts  [][]*disk.Faulty // every disk is wrapped; injectors are nil unless a test sets one
+	// catFor overrides the catalogue node i starts with (a wrapper around
+	// cat); swapping it on a running node would race its goroutines.
+	catFor map[int]catalogue.Catalogue
 }
 
 func newCluster(t *testing.T, n int) *cluster {
@@ -72,8 +77,12 @@ func newCluster(t *testing.T, n int) *cluster {
 func (c *cluster) start(i int) {
 	c.t.Helper()
 	cfg := Config{NodeName: string(rune('a' + i)), InternalToken: "peer", AllowSmallVolumes: true}
+	var cat catalogue.Catalogue = c.cat
+	if o := c.catFor[i]; o != nil {
+		cat = o
+	}
 	n, err := Start(context.Background(), cfg, Deps{Clock: c.clk, Rand: rand.NewChaCha8([32]byte{byte(i), 7}),
-		Disks: c.fss[i], Catalogue: c.cat, Transport: c.net.Endpoint(c.ids[i])})
+		Disks: c.fss[i], Catalogue: cat, Transport: c.net.Endpoint(c.ids[i])})
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -188,29 +197,156 @@ func TestStoppedOwnerShardMovesOn(t *testing.T) {
 	}
 }
 
-// An owner that dies with an open volume leaves it unsealed; until takeover
-// (7d) nobody else may finish it, so the shard answers 503 (rule 2), and the
-// owner's restart seals it and serves again.
-func TestDeadOwnerWithOpenVolumeIsUnavailableUntilItReturns(t *testing.T) {
+// A dead owner's shard is taken over (docs/handover.md §3): once its lease
+// and its node liveness ran out, the next node that serves the shard takes
+// the lease, seals the dead owner's open volume at the minimum over the
+// replicas it reaches, and serves reads and writes. Replaces the 7c test
+// "dead owner with an open volume is unavailable until it returns" (approved
+// design change, 2026-12-03).
+func TestDeadOwnerShardIsTakenOver(t *testing.T) {
 	c := newCluster(t, 3)
 	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("data")); code != 201 {
 		t.Fatal(code)
 	}
 	o := c.owner("bk", "dir/a")
-	other := (o + 1) % 3
+	other, third := (o+1)%3, (o+2)%3
+	ctx := context.Background()
+	b, _ := c.cat.GetBucket(ctx, "bk")
+	s, _ := names.Shard("dir/a", uint32(b.Shards))
 	// "Crash": the owner can no longer reach the catalogue, so its shutdown
 	// seals nothing and says no goodbye; its volume stays open.
 	c.nodes[o].d.Catalogue = &deadCat{c.cat}
 	_ = c.nodes[o].Stop(context.Background())
 	c.nodes[o] = nil
 	c.clk.Advance(31 * time.Second) // lease and node liveness expire
-	if code, _ := c.do(other, "GET", "/b/bk/dir/a", nil); code != http.StatusServiceUnavailable {
-		t.Fatalf("owner dead with an open volume: %d, want 503", code)
-	}
-	c.start(o)
+
 	if code, got := c.do(other, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "data" {
-		t.Fatalf("after the owner returned: %d %q", code, got)
+		t.Fatalf("read after takeover: %d %q", code, got)
 	}
+	vols, err := c.cat.ListShardVolumes(ctx, "bk", int(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range vols {
+		if v.State != catalogue.VolumeSealed {
+			t.Fatalf("dead owner's volume %v is %s after the takeover", v.ID, v.State)
+		}
+	}
+	// The clock jumped past NodeTTL at once: wait for the surviving nodes'
+	// next heartbeats (they run on their own tick) before placing replicas.
+	eventually(t, "survivors live again", func() bool {
+		live, err := c.cat.LiveNodes(ctx)
+		return err == nil && len(live) == 2
+	})
+	if code, body := c.do(third, "PUT", "/b/bk/dir/a", []byte("newer")); code != 201 {
+		t.Fatalf("write after takeover: %d %q", code, body)
+	}
+	if h := c.owner("bk", "dir/a"); h == o {
+		t.Fatal("the dead node still holds the lease")
+	}
+	// The old owner returns: it does not resume anything and serves the
+	// newest version through the new holder.
+	c.start(o)
+	if code, got := c.do(o, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "newer" {
+		t.Fatalf("read via the returned owner: %d %q", code, got)
+	}
+}
+
+// A takeover whose recovery fails keeps the lease, so the next acquire would
+// return early: the shard is deferred and tick retries the recovery without
+// waiting for another request (sim seed 2742, 2026-12-04).
+func TestFailedTakeoverRecoveryIsRetriedByTick(t *testing.T) {
+	c := newCluster(t, 3)
+	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("data")); code != 201 {
+		t.Fatal(code)
+	}
+	o := c.owner("bk", "dir/a")
+	other := (o + 1) % 3
+	ctx := context.Background()
+	b, _ := c.cat.GetBucket(ctx, "bk")
+	s, _ := names.Shard("dir/a", uint32(b.Shards))
+	fc := &flakyCat{Catalogue: c.cat}
+	c.stop(other)
+	c.catFor = map[int]catalogue.Catalogue{other: fc}
+	c.start(other)
+	c.nodes[o].d.Catalogue = &deadCat{c.cat}
+	_ = c.nodes[o].Stop(context.Background())
+	c.nodes[o] = nil
+	c.clk.Advance(31 * time.Second)
+
+	fc.failBegin.Store(true) // the takeover cannot seal now
+	if code, _ := c.do(other, "GET", "/b/bk/dir/a", nil); code != 503 {
+		t.Fatalf("read during a failed takeover: %d, want 503", code)
+	}
+	if h := c.owner("bk", "dir/a"); h != other {
+		t.Fatalf("lease holder %d, want %d", h, other)
+	}
+	fc.failBegin.Store(false)
+	eventually(t, "tick to finish the takeover", func() bool {
+		c.clk.Advance(time.Second)
+		vols, err := c.cat.ListShardVolumes(ctx, "bk", int(s))
+		if err != nil {
+			return false
+		}
+		for _, v := range vols {
+			if v.State != catalogue.VolumeSealed {
+				return false
+			}
+		}
+		return true
+	})
+	if code, got := c.do(other, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "data" {
+		t.Fatalf("read after the retried takeover: %d %q", code, got)
+	}
+}
+
+// A restarted node whose leftover volume's shard another node holds leaves
+// the volume to that holder instead of failing Start (docs/handover.md §6).
+func TestRestartLeavesTakenShardToItsHolder(t *testing.T) {
+	c := newCluster(t, 3)
+	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("data")); code != 201 {
+		t.Fatal(code)
+	}
+	o := c.owner("bk", "dir/a")
+	other := (o + 1) % 3
+	ctx := context.Background()
+	b, _ := c.cat.GetBucket(ctx, "bk")
+	s, _ := names.Shard("dir/a", uint32(b.Shards))
+	c.nodes[o].d.Catalogue = &deadCat{c.cat}
+	_ = c.nodes[o].Stop(context.Background())
+	c.nodes[o] = nil
+	c.clk.Advance(31 * time.Second)
+	// Another node holds the shard (it has not recovered the volume yet).
+	l, err := c.cat.AcquireShard(ctx, "bk", int(s), c.ids[other], 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.start(o) // fails the test if Start fails
+	vols, _ := c.cat.ListNodeUnsealedVolumes(ctx, c.ids[o])
+	if len(vols) != 1 {
+		t.Fatalf("the restarted node should have left its volume to the holder: %d unsealed", len(vols))
+	}
+	want := fmt.Sprintf("bk/%d", s)
+	if !slices.Contains(c.nodes[o].DebugState().DeferredShards, want) {
+		t.Fatalf("the taken shard must stay deferred: %v", c.nodes[o].DebugState().DeferredShards)
+	}
+	// A retry while the other node holds the shard keeps it deferred.
+	c.nodes[o].retryDeferred(ctx)
+	if !slices.Contains(c.nodes[o].DebugState().DeferredShards, want) {
+		t.Fatalf("a retry while the shard is held elsewhere dropped it: %v", c.nodes[o].DebugState().DeferredShards)
+	}
+	// The holder gives the lease up without recovering anything: the
+	// restarted node's retry takes the shard and seals its leftover itself.
+	if err := c.cat.ReleaseShard(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "leftover recovered by the restarted node", func() bool {
+		// Keep time moving: the maintenance loop's timer may be registered
+		// after any single advance.
+		c.clk.Advance(time.Second)
+		vols, err := c.cat.ListNodeUnsealedVolumes(ctx, c.ids[o])
+		return err == nil && len(vols) == 0 && len(c.nodes[o].DebugState().DeferredShards) == 0
+	})
 }
 
 // deadCat refuses every call that changes state: a node that lost the catalogue.
@@ -424,5 +560,34 @@ func TestRetryResolvingToSelfKeepsTheBody(t *testing.T) {
 	}
 	if code, got := c.do(2, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "raced to myself" {
 		t.Fatalf("read back %d %q", code, got)
+	}
+}
+
+// A forwarded client request that reaches the owner after the forwarder gave
+// up is refused: executing it could make an old version the latest after the
+// client saw a newer one acknowledged (docs/handover.md §12 item 6).
+func TestLateForwardedRequestIsRefused(t *testing.T) {
+	c := newCluster(t, 3)
+	if code, _ := c.do(0, "PUT", "/b/bk/dir/a", []byte("one")); code != 201 {
+		t.Fatal(code)
+	}
+	o := c.owner("bk", "dir/a")
+	from := (o + 1) % 3
+	c.net.Delay(c.ids[from], c.ids[o], "/b/")
+	if code, _ := c.do(from, "PUT", "/b/bk/dir/a", []byte("two")); code != 503 {
+		t.Fatalf("timed-out forward: %d, want 503", code)
+	}
+	if code, _ := c.do(from, "PUT", "/b/bk/dir/a", []byte("three")); code != 201 {
+		t.Fatalf("newer write: %d", code)
+	}
+	c.clk.Advance(31 * time.Second) // past the forward deadline
+	if st, err := c.net.DeliverParked(0); err != nil || st != 503 {
+		t.Fatalf("late delivery: %d %v, want 503", st, err)
+	}
+	if code, got := c.do(from, "GET", "/b/bk/dir/a", nil); code != 200 || string(got) != "three" {
+		t.Fatalf("latest after the late delivery: %d %q, want three", code, got)
+	}
+	if n := c.nodes[o].Metrics().Snapshot().Counters["forward_expired"]; n != 1 {
+		t.Fatalf("forward_expired = %d", n)
 	}
 }

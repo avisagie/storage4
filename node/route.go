@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +79,14 @@ func (n *Node) internalHandler() http.Handler {
 			n.serveReplica(w, r)
 			return
 		}
+		if expired(r, n.d.Clock.Now()) {
+			// The forwarder gave up on this request: executing it now could
+			// store a version after a newer one the client already saw
+			// acknowledged. Nobody reads this answer.
+			n.cnt.forwardExpired.Add(1)
+			plain(w, http.StatusServiceUnavailable, "forward deadline passed")
+			return
+		}
 		n.dispatch(&internalWriter{w}, r, true)
 	})
 }
@@ -87,6 +96,20 @@ func (n *Node) internalHandler() http.Handler {
 type internalWriter struct{ http.ResponseWriter }
 
 // Unwrap lets http.ResponseController reach the underlying writer.
+// expired reports whether a forwarded request's deadline (DeadlineHeader)
+// has passed at now. A request without the header has no deadline.
+func expired(r *http.Request, now time.Time) bool {
+	v := r.Header.Get(transport.DeadlineHeader)
+	if v == "" {
+		return false
+	}
+	ms, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return true // malformed: refuse rather than guess
+	}
+	return now.UnixMilli() > ms
+}
+
 func (w *internalWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // peerOnly reports whether w answers a forwarding peer.
@@ -134,21 +157,26 @@ func (n *Node) resolve(ctx context.Context, b catalogue.Bucket, idx int, write, 
 	if err != nil {
 		return 0, err
 	}
-	// Rule 2 applies while the shard has a volume that is not sealed: only
-	// its owner can finish it (takeover is milestone 7d). Once every volume is
+	// Rule 2 applies while the shard has a volume that is not sealed: its
+	// owner finishes it, as long as that owner is live. Once every volume is
 	// sealed its replicas are readable from any node, so with a transport the
-	// shard is free like a new one (docs/replication.md §7).
+	// shard is free like a new one (docs/replication.md §7). A dead owner's
+	// shard is free as well: whoever serves it next takes the lease and
+	// recovers the dead owner's volumes (takeover, docs/handover.md §3).
 	if len(vols) > 0 && (n.d.Transport == nil || !allSealed(vols)) {
 		t := catalogue.NodeID(uint64(vols[0].ID) >> 48) // newest volume first; the node part of its ID
-		if t != n.nodeID && !isLive(live, t) {
+		switch {
+		case t == n.nodeID || isLive(live, t):
+			return remember(t)
+		case n.d.Transport == nil:
 			return 0, errOwnerUnreachable
 		}
-		return remember(t)
 	}
-	// A shard with neither lease nor volumes. The answer is not cached: it is
-	// only a decision for the first write, and once that write has created the
-	// lease or a volume, rules 1 and 2 take over. A read of such a shard is
-	// "not found" wherever it is asked, so it stays here.
+	// A shard with no lease and no volume a live node is writing. The answer
+	// is not cached: it is only a decision for the next write, and once that
+	// write has created the lease or a volume, rules 1 and 2 take over. A read
+	// stays here: it finds sealed volumes from any node, and takes the shard
+	// over if a dead owner left a volume unsealed (shard.takeOverOrphansLocked).
 	if forwarded || !write {
 		return n.nodeID, nil
 	}
@@ -303,6 +331,7 @@ func (n *Node) relay(w http.ResponseWriter, r *http.Request, target catalogue.No
 	}
 	req.Header.Del("Authorization")
 	req.Header.Del(transport.ForwardedHeader)
+	req.Header.Set(transport.DeadlineHeader, strconv.FormatInt(n.d.Clock.Now().Add(n.cfg.ForwardTimeout).UnixMilli(), 10))
 	if n.cfg.InternalToken != "" {
 		req.Header.Set("Authorization", "Bearer "+n.cfg.InternalToken)
 	}

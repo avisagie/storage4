@@ -229,6 +229,9 @@ type simNode struct {
 	alarm simAlarms
 	n     *node.Node
 	start int // number of Starts so far, seeds the node's random source
+	// downOpen: while the node stays down (downNode), the volumes it had
+	// open when it died, for the restart check.
+	downOpen map[uint64]bool
 }
 
 // World is one simulated cluster plus the client oracle.
@@ -415,4 +418,26 @@ func (w *World) call(sn *simNode, method, bucket, name string, body []byte) resp
 
 // entry picks the node a client request enters at: any node, at random.
 // Requests for shards owned elsewhere are forwarded (docs/transport.md).
-func (w *World) entry() *simNode { return w.nodes[w.rng.IntN(len(w.nodes))] }
+func (w *World) entry() *simNode { return w.pickLive() }
+
+// pickLive returns a random running node. With every node running it draws
+// exactly as picking from all nodes did, so existing seeds keep their traces.
+func (w *World) pickLive() *simNode {
+	live := make([]*simNode, 0, len(w.nodes))
+	for _, sn := range w.nodes {
+		if sn.n != nil {
+			live = append(live, sn)
+		}
+	}
+	return live[w.rng.IntN(len(live))]
+}
+
+// downNode returns the node that is staying down, or nil.
+func (w *World) downNode() *simNode {
+	for _, sn := range w.nodes {
+		if sn.n == nil {
+			return sn
+		}
+	}
+	return nil
+}

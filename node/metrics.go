@@ -24,6 +24,7 @@ type counters struct {
 	ownerRequests                               atomic.Uint64 // object requests executed here, as the shard owner
 	uncertainWrites                             atomic.Uint64 // PUTs whose latest version could not be read (stored without dedup)
 	leaseExpiredAcks                            atomic.Uint64 // batches not acknowledged because the lease ran out (docs/handover.md §5)
+	forwardExpired                              atomic.Uint64 // forwarded requests refused because their deadline passed
 }
 
 func (c *counters) snapshot() map[string]uint64 {
@@ -46,5 +47,6 @@ func (c *counters) snapshot() map[string]uint64 {
 		"owner_requests":     c.ownerRequests.Load(),
 		"uncertain_writes":   c.uncertainWrites.Load(),
 		"lease_expired_acks": c.leaseExpiredAcks.Load(),
+		"forward_expired":    c.forwardExpired.Load(),
 	}
 }

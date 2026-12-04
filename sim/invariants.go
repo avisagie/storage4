@@ -10,6 +10,7 @@ import (
 
 	"storage4/catalogue"
 	"storage4/disk"
+	"storage4/names"
 	"storage4/node"
 	"storage4/volume"
 )
@@ -313,9 +314,27 @@ func (w *World) checkSettled() error {
 				return err
 			}
 			for _, v := range vols {
-				if v.State != catalogue.VolumeSealed && !open[uint64(v.ID)] {
-					return fmt.Errorf("liveness: volume %016x of %s/%d is still %s after the faults stopped", uint64(v.ID), b, s, v.State)
+				if v.State == catalogue.VolumeSealed || open[uint64(v.ID)] {
+					continue
 				}
+				if d := w.downNode(); d != nil && v.ID.Node() == d.id {
+					// Invariant 13: a dead owner's volume is taken over by
+					// whoever serves the shard; only a shard nobody served
+					// (no pool name hashes to it) may keep it.
+					if !w.poolTouches(bk, s) || !w.hasLiveReplica(v) {
+						// No pool name reaches the shard, or no usable
+						// replica is on a live node: nobody can take the
+						// volume over until the dead node returns (approved
+						// 2026-12-04; seed 801, all replicas on the owner's
+						// own disks after degraded placement).
+						continue
+					}
+					return fmt.Errorf("invariant 13: volume %016x of %s/%d of dead node %s is still %s after its shard was served (no takeover)", uint64(v.ID), b, s, d.name, v.State)
+				}
+				if w.waitsForDownNode(v) {
+					continue
+				}
+				return fmt.Errorf("liveness: volume %016x of %s/%d is still %s after the faults stopped", uint64(v.ID), b, s, v.State)
 			}
 		}
 	}
@@ -366,4 +385,51 @@ func (w *World) nodeByID(id catalogue.NodeID) *simNode {
 		}
 	}
 	return nil
+}
+
+// poolTouches reports whether a name of the workload's pool hashes to shard s
+// of bucket b.
+func (w *World) poolTouches(b catalogue.Bucket, s int) bool {
+	for i := range w.cfg.Names {
+		if si, err := names.Shard(fmt.Sprintf("dir/f%d", i), uint32(b.Shards)); err == nil && int(si) == s {
+			return true
+		}
+	}
+	return false
+}
+
+// waitsForDownNode: every usable replica of v is on the node that stays
+// down, and v's (live) owner has deferred its recovery. The volume cannot be
+// sealed until that node returns and must not be recorded empty, so it
+// legitimately stays unsealed (approved 2026-12-04).
+func (w *World) waitsForDownNode(v catalogue.Volume) bool {
+	d := w.downNode()
+	if d == nil {
+		return false
+	}
+	onDown := false
+	for _, r := range v.Replicas {
+		host := w.nodes[int(r.Disk[0])-1] // sim disk IDs start with node index + 1
+		switch {
+		case host == d && r.State == catalogue.ReplicaOK:
+			onDown = true
+		case r.State == catalogue.ReplicaOK:
+			return false // a reachable usable replica: it should have been sealed
+		}
+	}
+	owner := w.nodeByID(v.ID.Node())
+	if !onDown || owner == nil || owner.n == nil {
+		return false
+	}
+	return slices.Contains(owner.n.DebugState().DeferredShards, fmt.Sprintf("%s/%d", v.Bucket, v.Shard))
+}
+
+// hasLiveReplica reports whether v has a usable replica on a running node.
+func (w *World) hasLiveReplica(v catalogue.Volume) bool {
+	for _, r := range v.Replicas {
+		if r.State == catalogue.ReplicaOK && w.nodes[int(r.Disk[0])-1].n != nil {
+			return true
+		}
+	}
+	return false
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -420,4 +421,52 @@ func TestUnsealableLeftoverDefersInsteadOfFailingStart(t *testing.T) {
 		eventually(t, "deferred recovery to complete", func() bool { return len(r.n.DebugState().DeferredShards) == 0 })
 		r.wantAllReadable(t, []int{0})
 	})
+}
+
+// One leftover volume that cannot be sealed now must not keep the shard's
+// other leftovers unsealed: recovery tries them all (simulator seed 361,
+// 2026-12-04).
+func TestOneUnsealableLeftoverDoesNotBlockTheOthers(t *testing.T) {
+	var target atomic.Value // suffix of the volume file whose seal fails
+	target.Store("")
+	wrap := func(_ int, m *disk.Mem) disk.FS {
+		return disk.NewFaulty(m, func() {}, func(op disk.Op) disk.Decision {
+			if p := target.Load().(string); p != "" && op.Kind == disk.OpSync && strings.HasSuffix(op.Path, p) {
+				return disk.Decision{Err: disk.ErrIO}
+			}
+			return disk.Decision{}
+		})
+	}
+	r, fc := newSealRig(t, wrap)
+	// Two unsealed volumes: the first fills up and cannot be sealed (catalogue
+	// down), the next is open when the node stops, still without catalogue.
+	fc.failBegin.Store(true)
+	acked := fillUntilSealFails(t, r)
+	next := len(acked) + 1
+	r.want(r.put(fmt.Sprintf("/b/c/f%d", next), sealPayload(next)), 201)
+	_ = r.n.Stop(context.Background())
+	r.srv.Close()
+	r.n = nil
+	fc.failBegin.Store(false)
+	vols := r.volumes(t) // newest first
+	if len(vols) != 2 || vols[0].State == catalogue.VolumeSealed || vols[1].State == catalogue.VolumeSealed {
+		t.Fatalf("want two unsealed volumes, got %+v", vols)
+	}
+	// The newest cannot be sealed now; the older one can.
+	target.Store(fmt.Sprintf("%016x.vol", uint64(vols[0].ID)))
+	r.start()
+	got := r.volumes(t)
+	if got[1].State != catalogue.VolumeSealed {
+		t.Fatalf("the sealable leftover %v stayed %s behind the unsealable one", got[1].ID, got[1].State)
+	}
+	if got[0].State == catalogue.VolumeSealed {
+		t.Fatal("the unsealable leftover was recorded as sealed")
+	}
+	if st := r.n.DebugState(); len(st.DeferredShards) != 1 {
+		t.Fatalf("deferred = %v", st.DeferredShards)
+	}
+	target.Store("")
+	r.ticks(t, 2)
+	eventually(t, "deferred recovery to complete", func() bool { return len(r.n.DebugState().DeferredShards) == 0 })
+	r.wantAllReadable(t, append(acked, next))
 }

@@ -194,7 +194,10 @@ func (w *World) armDisk(sn *simNode, d int, k disk.OpKind, n int) {
 }
 
 func (w *World) diskFault() {
-	sn := w.nodes[w.rng.IntN(len(w.nodes))]
+	// Running nodes only: a fault armed on a node that is down would fire
+	// during its next Start, a fault model not covered yet (docs/handover.md
+	// §13, open item).
+	sn := w.pickLive()
 	d := w.rng.IntN(len(sn.flts))
 	k := []disk.OpKind{disk.OpSync, disk.OpWrite, disk.OpRead}[w.rng.IntN(3)]
 	n := 1 + w.rng.IntN(6)
@@ -240,7 +243,7 @@ func (w *World) restart(sn *simNode, afterKill bool) error {
 // writes at the node so the crash lands mid-append, kill, restart, and check
 // the restart invariants (6).
 func (w *World) crashNode() error {
-	sn := w.nodes[w.rng.IntN(len(w.nodes))]
+	sn := w.pickLive()
 	// Modes: 0 kill at rest; 1 crash mid-append while sn owns the writes; 2
 	// crash mid-append while sn only hosts replicas of other owners' writes
 	// (a replica host dying during an append, docs/replication.md §9).
@@ -274,7 +277,7 @@ func (w *World) crashNode() error {
 }
 
 func (w *World) cleanRestart() error {
-	sn := w.nodes[w.rng.IntN(len(w.nodes))]
+	sn := w.pickLive()
 	open := map[uint64]bool{}
 	for _, v := range sn.n.DebugState().OpenVolumes {
 		open[v.ID] = true
@@ -327,15 +330,18 @@ func (w *World) netFault() error {
 	a := w.rng.IntN(len(w.nodes))
 	b := (a + 1 + w.rng.IntN(len(w.nodes)-1)) % len(w.nodes)
 	from, to := w.nodes[a].id, w.nodes[b].id
-	switch k := w.rng.IntN(5); k {
+	switch k := w.rng.IntN(6); k {
 	case 4:
 		// Late delivery of replica traffic (docs/handover.md §9): the next
 		// replica request on the link times out for the sender and reaches
 		// the host later (deliverParked), after the sender moved on.
-		// Forwarded client requests are not delayed until they carry a
-		// deadline (§12 item 6).
 		w.net.Delay(from, to, replicaPrefix)
 		w.note("NET delay-replica %s->%s", w.nodes[a].name, w.nodes[b].name)
+	case 5:
+		// Late delivery of a forwarded client request: it reaches the owner
+		// after the forwarder's deadline and must be refused (§12 item 6).
+		w.net.Delay(from, to, "/b/")
+		w.note("NET delay-forward %s->%s", w.nodes[a].name, w.nodes[b].name)
 	case 0, 1, 2:
 		f := []tmem.Fault{tmem.DropRequest, tmem.DropResponse, tmem.Duplicate}[k]
 		w.net.Inject(from, to, f)
@@ -367,9 +373,19 @@ func (w *World) netFault() error {
 // replicaPrefix is the path prefix of the replica service (node/replicasvc.go).
 const replicaPrefix = "/internal/replica/"
 
+// lateForward is how late a parked forwarded client request arrives: past
+// the forwarder's deadline (ForwardTimeout, default 30 s) by more than the
+// largest clock difference between two nodes. A request arriving within the
+// skew window is not modelled: the deadline bound is approximate by design
+// (docs/handover.md §12 item 6).
+const lateForward = 30*time.Second + 2*maxClockOffset + time.Second
+
 // deliverParked hands one parked (late) request to its peer.
 func (w *World) deliverParked() {
 	i := w.rng.IntN(w.net.Parked())
+	if strings.HasPrefix(w.net.ParkedPath(i), "/b/") {
+		w.advance(lateForward)
+	}
 	st, err := w.net.DeliverParked(i)
 	w.note("NET late delivery #%d -> %d err=%v", i, st, err != nil)
 }
@@ -379,10 +395,7 @@ func (w *World) deliverParked() {
 // told (the zombie owner, docs/handover.md §5). Requests keep arriving,
 // some at the cut node.
 func (w *World) catalogueCut() error {
-	sn := w.nodes[w.rng.IntN(len(w.nodes))]
-	if sn.n == nil {
-		return nil
-	}
+	sn := w.pickLive()
 	sn.cat.cut.Store(true)
 	w.note("CATCUT node=%s on", sn.name)
 	for range 1 + w.rng.IntN(3) {
@@ -416,7 +429,7 @@ func (w *World) catalogueCut() error {
 func (w *World) killAfterServe() error {
 	b, name := w.pickName()
 	o := w.ownerOf(b, name)
-	if o < 0 || w.nodes[o].n == nil {
+	if o < 0 || w.nodes[o].n == nil || w.downNode() != nil {
 		return w.put(b, name, w.content())
 	}
 	owner := w.nodes[o]
@@ -499,6 +512,36 @@ func (w *World) raceStep() error {
 	return nil
 }
 
+// stayDown kills a node and leaves it down for later steps, so that its
+// shards are taken over by other nodes (docs/handover.md §3). At most one
+// node is down at a time.
+func (w *World) stayDown() error {
+	if w.downNode() != nil || w.live() < 2 {
+		return nil
+	}
+	sn := w.pickLive()
+	sn.downOpen = map[uint64]bool{}
+	for _, v := range sn.n.DebugState().OpenVolumes {
+		sn.downOpen[v.ID] = true
+	}
+	w.note("DOWN node=%s open=%d", sn.name, len(sn.downOpen))
+	w.kill(sn)
+	return nil
+}
+
+// comeBack restarts the node that stayed down and checks the restart
+// invariants (6).
+func (w *World) comeBack(sn *simNode) error {
+	w.note("BACK node=%s", sn.name)
+	if err := w.restart(sn, true); err != nil {
+		return err
+	}
+	w.quiesce()
+	open := sn.downOpen
+	sn.downOpen = nil
+	return w.checkRestarted(sn, open)
+}
+
 // Step runs one random step, then checks every invariant.
 func (w *World) Step() error {
 	w.stepNo++
@@ -543,8 +586,15 @@ func (w *World) Step() error {
 		err = w.crashNode()
 	case p < 98:
 		err = w.killAfterServe()
-	default:
+	case p < 99:
 		err = w.catalogueCut()
+	default:
+		err = w.stayDown()
+	}
+	if err == nil {
+		if sn := w.downNode(); sn != nil && w.rng.IntN(8) == 0 {
+			err = w.comeBack(sn)
+		}
 	}
 	if err == nil && w.net.Parked() > 0 && w.rng.IntN(3) == 0 {
 		w.deliverParked()
@@ -587,6 +637,20 @@ func (w *World) Run() error {
 	}
 	w.note("SETTLE")
 	w.advance(nodeTTL)
+	// A node that is still down stays down: read every name once, so every
+	// shard the pool touches is served, and taken over if its owner is dead
+	// (invariant 13, docs/handover.md §9).
+	if w.downNode() != nil {
+		w.advance(nodeTTL)
+		for _, b := range w.buckets {
+			for i := range w.cfg.Names {
+				if err := w.get(b, fmt.Sprintf("dir/f%d", i)); err != nil {
+					return fail(err)
+				}
+			}
+		}
+		w.advance(nodeTTL / 3)
+	}
 	if err := w.checkSettled(); err != nil {
 		return fail(err)
 	}

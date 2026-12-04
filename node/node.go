@@ -300,6 +300,15 @@ func (n *Node) recoverAll(ctx context.Context) error {
 			err = sh.releaseLocked(ctx)
 		}
 		sh.mu.Unlock()
+		if errors.Is(err, catalogue.ErrLeaseHeld) {
+			// Another node took the shard over while we were down: its lease
+			// holder recovers our leftover volumes (docs/handover.md §6). We
+			// keep the shard deferred until they are sealed, by whoever, so
+			// they cannot be forgotten if the holder's recovery fails and it
+			// lets the lease go.
+			n.deferRecovery(k)
+			continue
+		}
 		if errors.Is(err, errReplicasUnreachable) || errors.Is(err, errNoReplicaSealed) {
 			// No replica of a leftover volume could be reached, or none could
 			// be sealed: do not fail the whole node for one volume (decided
@@ -734,7 +743,7 @@ func (n *Node) recoverVolume(ctx context.Context, l catalogue.Lease, v catalogue
 		}
 		st, err := n.remoteStat(ctx, host, cr.Disk, v.Bucket, id)
 		switch {
-		case isRemoteStatus(err, http.StatusNotFound):
+		case isRemoteStatus(err, http.StatusGone):
 			markReplica(cr.Disk, catalogue.ReplicaLost, "a volume replica is missing")
 			continue
 		case err != nil:
@@ -837,6 +846,21 @@ func (n *Node) forgetKnownEmpty(id catalogue.VolumeID) {
 	delete(n.knownEmpty, id)
 }
 
+// unsealedIn reports whether this node owns an unsealed volume of shard k
+// (true when the catalogue cannot say).
+func (n *Node) unsealedIn(ctx context.Context, k shardKey) bool {
+	vols, err := n.d.Catalogue.ListNodeUnsealedVolumes(ctx, n.nodeID)
+	if err != nil {
+		return true
+	}
+	for _, v := range vols {
+		if v.Bucket == k.bucket && v.Shard == k.shard {
+			return true
+		}
+	}
+	return false
+}
+
 func (n *Node) deferRecovery(k shardKey) {
 	n.deferMu.Lock()
 	defer n.deferMu.Unlock()
@@ -873,6 +897,10 @@ func (n *Node) retryDeferred(ctx context.Context) {
 				done = sh.recoverLeftoversLocked(ctx) == nil
 			} else if err = sh.acquireLocked(ctx); err == nil {
 				done = true
+			} else if errors.Is(err, catalogue.ErrLeaseHeld) {
+				// Another node holds the shard and recovers our leftovers;
+				// done once none is left unsealed (docs/handover.md §6).
+				done = !n.unsealedIn(ctx, k)
 			}
 			if sh.leased && sh.open == nil && len(sh.pending) == 0 {
 				_ = sh.releaseLocked(ctx)

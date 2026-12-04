@@ -61,6 +61,12 @@ type Config struct {
 	// PlaceCutoff stops placing new replicas on a disk filled to this ratio
 	// (0 < cutoff <= 1, default 0.85).
 	PlaceCutoff float64
+	// ForwardTimeout is how long a relaying node waits for the owner's
+	// answer to a forwarded client request (default 30 s). The request
+	// carries the deadline; the owner refuses it once the deadline passed
+	// (docs/handover.md §12 item 6). The HTTP transport enforces the wait
+	// (milestone 9).
+	ForwardTimeout time.Duration
 	// NidxHandles bounds cached index/volume file handles per disk (default
 	// 64); NidxIdle closes handles unused this long (default 1 min).
 	NidxHandles int
@@ -116,6 +122,12 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.MinReplicaNodes < 1 || c.MinReplicaNodes > ReplicaCount {
 		return c, fmt.Errorf("%w: MinReplicaNodes %d not in 1..%d", ErrConfig, c.MinReplicaNodes, ReplicaCount)
+	}
+	if c.ForwardTimeout == 0 {
+		c.ForwardTimeout = 30 * time.Second
+	}
+	if c.ForwardTimeout < 0 {
+		return c, fmt.Errorf("%w: negative ForwardTimeout", ErrConfig)
 	}
 	if c.PlaceCutoff == 0 {
 		c.PlaceCutoff = 0.85

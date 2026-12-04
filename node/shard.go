@@ -82,6 +82,11 @@ type shard struct {
 	// unknown: volume numbers of unsealed volumes without a name map here
 	// (see refreshLocked); lookups that reach one are uncertain.
 	unknown []int64
+	// orphans: nodes other than this one that own an unsealed volume of the
+	// shard (see refreshLocked). If one of them is not live, a node that
+	// serves the shard without its lease takes the lease over and recovers
+	// the volume (docs/handover.md §3).
+	orphans []catalogue.NodeID
 }
 
 // loadLocked reads the shard's volumes once.
@@ -127,12 +132,16 @@ func (sh *shard) refreshLocked(ctx context.Context) error {
 		ours[p.vol.ID] = true
 	}
 	sh.unknown = sh.unknown[:0]
+	sh.orphans = sh.orphans[:0]
 	for _, v := range vols {
 		switch {
 		case v.State == catalogue.VolumeSealed:
 			sh.n.forgetKnownEmpty(v.ID)
 		case !ours[v.ID] && !sh.n.isKnownEmpty(v.ID):
 			sh.unknown = append(sh.unknown, v.VolumeNumber)
+		}
+		if v.State != catalogue.VolumeSealed && v.ID.Node() != sh.n.nodeID {
+			sh.orphans = append(sh.orphans, v.ID.Node())
 		}
 	}
 	sh.loaded = true
@@ -164,10 +173,18 @@ func (sh *shard) acquireLocked(ctx context.Context) error {
 	}
 	sh.lease, sh.leased = l, true
 	sh.renewedLocked(now)
-	if err := sh.refreshLocked(ctx); err != nil {
-		return err
+	err = sh.refreshLocked(ctx)
+	if err == nil {
+		err = sh.recoverLeftoversLocked(ctx)
 	}
-	return sh.recoverLeftoversLocked(ctx)
+	if err != nil {
+		// The lease is held, so the next acquire returns early: without this
+		// nothing would retry the recovery (a takeover whose first attempt
+		// failed left the dead owner's volume unsealed, sim seed 2742,
+		// 2026-12-04). Tick retries it (retryDeferred).
+		n.deferRecovery(shardKey{sh.bucket, sh.idx})
+	}
+	return err
 }
 
 // renewedLocked records a successful acquire or renew whose call started at
@@ -249,15 +266,47 @@ func (sh *shard) recoverLeftoversLocked(ctx context.Context) error {
 	for _, p := range sh.pending {
 		pending[p.vol.ID] = true // retried by retryPendingLocked from its acked length
 	}
+	// Every leftover is tried: one that cannot be recovered now (its only
+	// usable replica on a node that is down) must not keep the others
+	// unsealed (simulator seed 361, 2026-12-04). The first error is returned.
+	var first error
 	for _, v := range vols {
 		if v.State == catalogue.VolumeSealed || (sh.open != nil && sh.open.vol.ID == v.ID) || pending[v.ID] {
 			continue
 		}
-		if err := sh.n.recoverVolume(ctx, sh.lease, v); err != nil {
-			return fmt.Errorf("recover volume: %w", err)
+		if err := sh.n.recoverVolume(ctx, sh.lease, v); err != nil && first == nil {
+			first = fmt.Errorf("recover volume: %w", err)
 		}
 	}
-	return sh.refreshLocked(ctx)
+	if err := sh.refreshLocked(ctx); err != nil && first == nil {
+		first = err
+	}
+	return first
+}
+
+// takeOverOrphansLocked: a shard served here without its lease has unsealed
+// volumes of a node that is no longer live (a dead owner). Take the lease,
+// which recovers (fences and seals) every leftover volume of the shard,
+// whoever wrote it (docs/handover.md §3). Best effort: if the lease is held
+// elsewhere or the recovery cannot complete, the lookup stays uncertain and
+// a later request tries again.
+func (sh *shard) takeOverOrphansLocked(ctx context.Context) {
+	n := sh.n
+	if sh.leased || len(sh.orphans) == 0 || n.d.Transport == nil {
+		return
+	}
+	live, err := n.d.Catalogue.LiveNodes(ctx)
+	if err != nil {
+		return
+	}
+	for _, o := range sh.orphans {
+		if !isLive(live, o) {
+			if err := sh.acquireLocked(ctx); err != nil && !errors.Is(err, catalogue.ErrLeaseHeld) {
+				n.d.Logger.Warn("shard takeover incomplete", "err", err.Error())
+			}
+			return
+		}
+	}
 }
 
 // leaseOnly makes sure the lease is held without opening a volume.
@@ -633,6 +682,7 @@ func (sh *shard) lookupExcluding(ctx context.Context, name string, excl exclusio
 		sh.mu.Unlock()
 		return nil, false, err
 	}
+	sh.takeOverOrphansLocked(ctx)
 	ov := sh.open
 	pend := append([]*openVolume(nil), sh.pending...)
 	sealed := append([]catalogue.Volume(nil), sh.sealed...)

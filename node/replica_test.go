@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"net/http"
 	"testing"
 	"time"
 
@@ -170,6 +171,40 @@ func TestReplicaServiceRefusals(t *testing.T) {
 	c.nodes[0].cfg.InternalToken = "wrong"
 	if _, err := c.nodes[0].createRemoteReplica(ctx, c.ids[1], c.nodes[1].disks[0].id, testHeader(0x00010000000000d3), 1, 2, 1<<20); err == nil {
 		t.Fatal("create with a wrong internal token succeeded")
+	}
+}
+
+// "Name not in this volume" (404) is the only answer a lookup may take as
+// authoritative. A disk the host does not serve (503) or a missing volume
+// file (410) must not read as "absent", and only a missing file marks a
+// replica lost (simulator seed 95, 2026-12-04: a disk the restarted host had
+// left out after a read error made an acknowledged name read as 404).
+func TestReplicaAnswersKeepAbsentApartFromUnavailable(t *testing.T) {
+	c := newCluster(t, 3)
+	ctx := context.Background()
+	r := c.remote(t, 1, 0x00010000000000a1)
+	if _, err := r.append([]volume.Entry{entry("dir/a", "alpha")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.sealLive(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.nodes[0].remoteLookup(ctx, r.host, r.id, "bk", r.vol, "dir/zz"); !errors.Is(err, nameindex.ErrNotFound) {
+		t.Fatalf("absent name: %v, want ErrNotFound", err)
+	}
+	// A disk the host does not serve.
+	if _, err := c.nodes[0].remoteLookup(ctx, r.host, catalogue.DiskID{0xee}, "bk", r.vol, "dir/a"); err == nil || errors.Is(err, nameindex.ErrNotFound) {
+		t.Fatalf("unserved disk: %v, must be an error other than ErrNotFound", err)
+	}
+	if _, err := c.nodes[0].remoteStat(ctx, r.host, catalogue.DiskID{0xee}, "bk", r.vol); !isRemoteStatus(err, http.StatusServiceUnavailable) {
+		t.Fatalf("stat on an unserved disk: %v, want 503", err)
+	}
+	// A volume file that does not exist on a served disk.
+	if _, err := c.nodes[0].remoteLookup(ctx, r.host, r.id, "bk", 0x00010000000000a2, "dir/a"); err == nil || errors.Is(err, nameindex.ErrNotFound) {
+		t.Fatalf("missing volume: %v, must be an error other than ErrNotFound", err)
+	}
+	if _, err := c.nodes[0].remoteStat(ctx, r.host, r.id, "bk", 0x00010000000000a2); !isRemoteStatus(err, http.StatusGone) {
+		t.Fatalf("stat of a missing volume: %v, want 410", err)
 	}
 }
 

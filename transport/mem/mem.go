@@ -121,6 +121,13 @@ func (n *Network) Parked() int {
 	return len(n.parked)
 }
 
+// ParkedPath returns the path of parked request i.
+func (n *Network) ParkedPath(i int) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.parked[i].req.Path
+}
+
 // DeliverParked hands parked request i to its peer's current handler and
 // discards the answer. It returns the peer's status, or an error if the peer
 // is gone or unreachable now (the request is then lost).

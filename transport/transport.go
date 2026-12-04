@@ -49,3 +49,10 @@ type Transport interface {
 // ForwardedHeader marks a request relayed by a peer; its value is the sender's
 // node ID in decimal. Only the internal listener honours it.
 const ForwardedHeader = "X-Storage4-Forwarded"
+
+// DeadlineHeader carries the time (Unix milliseconds, the forwarder's clock)
+// after which the forwarder has given up on a relayed client request. The
+// receiver refuses a request that arrives later, so a late delivery can never
+// store a version after a newer one the client already saw acknowledged
+// (docs/handover.md §12 item 6). Clock skew makes the bound approximate.
+const DeadlineHeader = "X-Storage4-Deadline"

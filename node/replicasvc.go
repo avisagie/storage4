@@ -110,7 +110,14 @@ type replicaError struct {
 func (e *replicaError) Error() string { return e.msg }
 
 var (
-	errHostUnknownDisk = &replicaError{http.StatusNotFound, "disk not on this node"}
+	// Status codes of the replica service (internal wire protocol): 404 only
+	// means "name not in this volume" (lookup); 410 means the volume file does
+	// not exist on this disk (the replica is gone: recovery marks it lost);
+	// 503 means the disk is not served here now (it may be later: never lost).
+	// Mixing these made a disk the host had left out read as "name absent"
+	// (simulator, 2026-12-04).
+	errHostUnknownDisk = &replicaError{http.StatusServiceUnavailable, "disk not served by this node"}
+	errHostNoVolume    = &replicaError{http.StatusGone, "no such volume"}
 	errHostNoReplica   = &replicaError{http.StatusConflict, "no open replica (sealed, closed or host restarted)"}
 	errHostBadRequest  = &replicaError{http.StatusBadRequest, "bad request"}
 	errHostOutOfStep   = &replicaError{http.StatusConflict, "append does not start at the replica's committed length"}
@@ -145,7 +152,7 @@ func (n *Node) serveReplica(w http.ResponseWriter, r *http.Request) {
 	case verb == "stat" && r.Method == http.MethodPost:
 		out, err = n.hostStat(d, k, bucket)
 	default:
-		err = &replicaError{http.StatusNotFound, "unknown replica verb"}
+		err = &replicaError{http.StatusBadRequest, "unknown replica verb"}
 	}
 	if err != nil {
 		replicaFail(w, err)
@@ -166,6 +173,8 @@ func replicaFail(w http.ResponseWriter, err error) {
 		plain(w, http.StatusInsufficientStorage, "volume full")
 	case errors.Is(err, nameindex.ErrNotFound):
 		plain(w, http.StatusNotFound, "not found")
+	case errors.Is(err, disk.ErrNotExist):
+		plain(w, http.StatusGone, "no such volume")
 	case errors.Is(err, volume.ErrShortReplica):
 		plain(w, http.StatusUnprocessableEntity, "replica shorter than committed length")
 	case errors.Is(err, volume.ErrSealMismatch):
@@ -352,7 +361,7 @@ func (n *Node) hostReadHead(d *localDisk, k hostKey, bucket string, body []byte)
 	f, err := d.fs.OpenFile(volume.Path(bucket, k.vol), 0)
 	if err != nil {
 		if errors.Is(err, disk.ErrNotExist) {
-			return nil, &replicaError{http.StatusNotFound, "no such volume"}
+			return nil, errHostNoVolume
 		}
 		return nil, err
 	}
@@ -368,7 +377,7 @@ func (n *Node) hostStat(d *localDisk, k hostKey, bucket string) ([]byte, error) 
 	f, err := d.fs.OpenFile(volume.Path(bucket, k.vol), 0)
 	if err != nil {
 		if errors.Is(err, disk.ErrNotExist) {
-			return nil, &replicaError{http.StatusNotFound, "no such volume"}
+			return nil, errHostNoVolume
 		}
 		return nil, err
 	}
