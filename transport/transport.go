@@ -18,6 +18,12 @@ type NodeID = catalogue.NodeID
 // unknown (docs/transport.md §3).
 var ErrNetwork = errors.New("transport: network failure")
 
+// ErrRefused is wrapped (together with ErrNetwork) by a failure that proves
+// the peer never received the request: nothing listens there (connection
+// refused, the peer stopped). The caller may retry the request elsewhere, as
+// after a 421 (docs/transport.md §3, "connect failure").
+var ErrRefused = errors.New("transport: peer not serving")
+
 // Request is a client request relayed to the shard owner. The body is the
 // whole buffered body; it is never parsed or logged by the transport.
 type Request struct {

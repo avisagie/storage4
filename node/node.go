@@ -570,6 +570,11 @@ func (n *Node) tick(ctx context.Context) {
 					sh.dropLeaseLocked()
 				}
 			}
+			if sh.leased && !now.Before(sh.refreshedAt.Add(n.cfg.LeaseTTL)) {
+				// Replica states set by others (a host marking a replica
+				// lost) were otherwise read only at lease acquisition.
+				_ = sh.refreshLocked(ctx)
+			}
 		}
 		sh.mu.Unlock()
 	}
@@ -645,12 +650,18 @@ func (n *Node) Stop(ctx context.Context) error {
 	case <-ctx.Done():
 		keep(ctx.Err())
 	}
-	if n.stopServe != nil {
-		n.stopServe() // peers stop sending before we drain
-	}
+	// The internal handler stays registered until the leases are released:
+	// meanwhile a forwarded request answers 421 (enter), so its forwarder
+	// re-resolves at once; once the shards are free it finds the next owner
+	// (clean handover, docs/handover.md §6).
 	n.hosted.closeAll() // hosted replicas are not resumed by anyone; their owners seal
 	n.cancel()
 	n.wg.Wait()
+	// Phase B of takeovers still waiting (fenced foreign volumes): seal and
+	// index them now, so the shard is left whole for the next holder instead
+	// of uncertain until it fences again. Best effort: what fails stays for
+	// the next holder.
+	n.finishTakeovers(ctx)
 	n.mu.Lock()
 	shards := make([]*shard, 0, len(n.shards))
 	for _, sh := range n.shards {
@@ -678,6 +689,9 @@ func (n *Node) Stop(ctx context.Context) error {
 	// wait for NodeTTL.
 	if err := n.d.Catalogue.Goodbye(ctx, n.nodeID, n.instance); err != nil {
 		keep(err)
+	}
+	if n.stopServe != nil {
+		n.stopServe() // from here peers see "not serving" (transport.ErrRefused)
 	}
 	return first
 }

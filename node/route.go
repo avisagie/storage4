@@ -63,7 +63,9 @@ func (c *routeCache) drop(k shardKey) {
 // internalHandler is what the transport delivers forwarded requests to.
 func (n *Node) internalHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !n.enter(w) {
+		// Replica traffic of a stopping node answers 503 (replica
+		// unavailable); a forwarded object request 421.
+		if !n.enter(w, !strings.HasPrefix(r.URL.Path, replicaPrefix)) {
 			return
 		}
 		defer n.inflight.Done()
@@ -370,6 +372,13 @@ func (n *Node) relay(w http.ResponseWriter, r *http.Request, target catalogue.No
 	}
 	n.cnt.forwards.Add(1)
 	resp, err := n.d.Transport.Forward(r.Context(), target, req)
+	if errors.Is(err, transport.ErrRefused) {
+		// The target never saw the request (it stopped, so a cached route
+		// is stale): safe to re-resolve, as after a 421 (docs/transport.md §3).
+		n.cnt.forwardErrors.Add(1)
+		n.routes.drop(shardKey{bucket, idx})
+		return relayMisdirected
+	}
 	if err != nil {
 		// The outcome is unknown: for a PUT the owner may have stored it.
 		// The client retries; dedup answers 200 if it landed.

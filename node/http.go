@@ -41,11 +41,19 @@ var (
 func (n *Node) Handler() http.Handler { return http.HandlerFunc(n.serve) }
 
 // enter registers an in-flight request; false means the node is stopping and
-// the answer has been written. Callers defer n.inflight.Done() on true.
-func (n *Node) enter(w http.ResponseWriter) bool {
+// the answer has been written: 503, or with misdirect (a request a peer
+// forwarded to us as the shard owner) 421, so the forwarder re-resolves at
+// once instead of failing the client (docs/handover.md §6). Callers defer
+// n.inflight.Done() on true.
+func (n *Node) enter(w http.ResponseWriter, misdirect bool) bool {
 	n.reqMu.RLock()
 	defer n.reqMu.RUnlock()
 	if n.stopping {
+		if misdirect {
+			n.cnt.misdirected.Add(1)
+			plain(w, http.StatusMisdirectedRequest, "stopping")
+			return false
+		}
 		retryLater(w, http.StatusServiceUnavailable, "shutting down")
 		return false
 	}
@@ -54,7 +62,7 @@ func (n *Node) enter(w http.ResponseWriter) bool {
 }
 
 func (n *Node) serve(w http.ResponseWriter, r *http.Request) {
-	if !n.enter(w) {
+	if !n.enter(w, false) {
 		return
 	}
 	defer n.inflight.Done()

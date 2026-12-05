@@ -102,11 +102,17 @@ func TestStoppedAndUnknownPeers(t *testing.T) {
 	stop := n.Endpoint(2).Serve(h)
 	a := n.Endpoint(1)
 	stop()
-	if _, err := fwd(a); !errors.Is(err, transport.ErrNetwork) {
+	// Nothing listens: the request certainly did not arrive (ErrRefused).
+	if _, err := fwd(a); !errors.Is(err, transport.ErrNetwork) || !errors.Is(err, transport.ErrRefused) {
 		t.Fatalf("stopped peer: %v", err)
 	}
-	if _, err := a.Forward(context.Background(), 9, &transport.Request{Method: "GET", Path: "/"}); !errors.Is(err, transport.ErrNetwork) {
+	if _, err := a.Forward(context.Background(), 9, &transport.Request{Method: "GET", Path: "/"}); !errors.Is(err, transport.ErrNetwork) || !errors.Is(err, transport.ErrRefused) {
 		t.Fatalf("unknown peer: %v", err)
+	}
+	// A partition is not a refusal: the sender cannot tell what happened.
+	n.Cut(1, 2)
+	if _, err := fwd(a); !errors.Is(err, transport.ErrNetwork) || errors.Is(err, transport.ErrRefused) {
+		t.Fatalf("cut link to a stopped peer: %v", err)
 	}
 }
 

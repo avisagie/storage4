@@ -211,6 +211,9 @@ func (e *endpoint) Forward(ctx context.Context, to transport.NodeID, req *transp
 		return nil, netErr("request to node %d timed out", to)
 	}
 	e.n.mu.Unlock()
+	if h == nil && !cut {
+		return nil, fmt.Errorf("%w: %w: node %d not serving", transport.ErrNetwork, transport.ErrRefused, to)
+	}
 	if cut || h == nil || f == DropRequest {
 		return nil, netErr("node %d unreachable", to)
 	}

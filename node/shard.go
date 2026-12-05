@@ -95,6 +95,10 @@ type shard struct {
 	// phase B (seal and index, from tick). The shard keeps its lease while
 	// any is left. Cleared when the lease goes: the next holder fences again.
 	fenced map[catalogue.VolumeID]bool
+	// refreshedAt: when the volume list was last read (refreshLocked). A
+	// leased shard re-reads it from tick every LeaseTTL, to see replica
+	// states others recorded (docs/handover.md §6).
+	refreshedAt time.Time
 }
 
 // loadLocked reads the shard's volumes once.
@@ -155,6 +159,7 @@ func (sh *shard) refreshLocked(ctx context.Context) error {
 		}
 	}
 	sh.loaded = true
+	sh.refreshedAt = sh.n.d.Clock.Now()
 	return nil
 }
 
