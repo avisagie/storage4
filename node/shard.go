@@ -656,7 +656,9 @@ func (sh *shard) sealVolumeLocked(ctx context.Context, ov *openVolume, reason st
 	}
 	if err != nil {
 		if errors.Is(err, catalogue.ErrLeaseLost) {
-			sh.unleasedLocked()
+			// The lease is gone: so is the right to hold any open volume of
+			// the shard, not only this one.
+			sh.dropLeaseLocked()
 		}
 		return fmt.Errorf("seal (%s): %w", reason, err)
 	}
