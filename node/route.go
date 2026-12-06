@@ -60,6 +60,34 @@ func (c *routeCache) drop(k shardKey) {
 	delete(c.m, k)
 }
 
+// leaverSet remembers peers that answered 421 "leaving": new shards are not
+// allocated to them for a while, so the retry of a write does not land on the
+// same node again (and many writers do not all pick it in turn).
+type leaverSet struct {
+	mu    sync.Mutex
+	until map[catalogue.NodeID]time.Time
+}
+
+func (s *leaverSet) mark(id catalogue.NodeID, until time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.until == nil {
+		s.until = map[catalogue.NodeID]time.Time{}
+	}
+	s.until[id] = until
+}
+
+func (s *leaverSet) is(id catalogue.NodeID, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.until[id]
+	if ok && !now.Before(u) {
+		delete(s.until, id)
+		return false
+	}
+	return ok
+}
+
 // internalHandler is what the transport delivers forwarded requests to.
 func (n *Node) internalHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -196,7 +224,11 @@ func (n *Node) resolve(ctx context.Context, b catalogue.Bucket, idx int, write, 
 	// last heartbeat (not the volumes its disks host: replica hosting is a
 	// different resource, docs/transport.md §8).
 	var cands []OwnerCandidate
+	leaving := n.leaving.Load()
 	for _, ni := range live {
+		if ni.ID == n.nodeID && leaving || n.leavers.is(ni.ID, now) {
+			continue // a node that is shutting down gets no new shard
+		}
 		if usable[ni.ID] >= ReplicaCount {
 			cands = append(cands, OwnerCandidate{Node: ni.ID, Load: ni.OwnedVolumes})
 		}
@@ -248,7 +280,18 @@ func isLive(live []catalogue.NodeInfo, id catalogue.NodeID) bool {
 // routeObject sends an object request to its owner if that is another node.
 // It reports whether it answered the request; false means "serve it here".
 func (n *Node) routeObject(w http.ResponseWriter, r *http.Request, bucket, name string, forwarded bool) bool {
+	return n.route(w, r, bucket, name, forwarded, nil)
+}
+
+// route is routeObject; a non-nil pre carries a PUT body already buffered by
+// the local handler, which found the shard handed over and wants the request
+// served elsewhere: it is never served here (docs/handover.md §12 item 8).
+func (n *Node) route(w http.ResponseWriter, r *http.Request, bucket, name string, forwarded bool, pre *pendingBody) bool {
 	if n.d.Transport == nil {
+		if pre != nil {
+			retryLater(w, http.StatusServiceUnavailable, "unavailable")
+			return true
+		}
 		return false
 	}
 	ctx := r.Context()
@@ -267,15 +310,22 @@ func (n *Node) routeObject(w http.ResponseWriter, r *http.Request, bucket, name 
 		return false
 	}
 	idx := int(si)
-	var pb pendingBody // a PUT body is read once, however many attempts follow
+	pb := pre // a PUT body is read once, however many attempts follow
+	if pb == nil {
+		pb = &pendingBody{}
+	}
 	defer pb.free(n)
 	for attempt := range 2 {
-		target, err := n.resolve(ctx, b, idx, r.Method == http.MethodPut, forwarded, attempt > 0)
+		target, err := n.resolve(ctx, b, idx, r.Method == http.MethodPut, forwarded, attempt > 0 || pre != nil)
 		if err != nil {
 			n.fail(w, err)
 			return true
 		}
 		if target == n.nodeID {
+			if pre != nil {
+				retryLater(w, http.StatusServiceUnavailable, "unavailable") // nobody else can take it
+				return true
+			}
 			if pb.loaded {
 				// A retry that resolved to us after the first attempt was
 				// relayed: the request body was consumed into pb, so the
@@ -290,7 +340,7 @@ func (n *Node) routeObject(w http.ResponseWriter, r *http.Request, bucket, name 
 			plain(w, http.StatusMisdirectedRequest, "misdirected")
 			return true
 		}
-		switch n.relay(w, r, target, b.Name, idx, &pb) {
+		switch n.relay(w, r, target, b.Name, idx, pb) {
 		case relayDone:
 			return true
 		case relayMisdirected:
@@ -333,6 +383,7 @@ func (n *Node) relay(w http.ResponseWriter, r *http.Request, target catalogue.No
 	}
 	req.Header.Del("Authorization")
 	req.Header.Del(transport.ForwardedHeader)
+	req.Header.Del("Content-Length") // the transport sets it from the body (a rebuilt multipart body differs)
 	req.Header.Set(transport.DeadlineHeader, strconv.FormatInt(n.d.Clock.Now().Add(n.cfg.ForwardTimeout).UnixMilli(), 10))
 	if n.cfg.InternalToken != "" {
 		req.Header.Set("Authorization", "Bearer "+n.cfg.InternalToken)
@@ -390,6 +441,9 @@ func (n *Node) relay(w http.ResponseWriter, r *http.Request, target catalogue.No
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.Status == http.StatusMisdirectedRequest {
+		if resp.Header.Get(transport.LeavingHeader) != "" {
+			n.leavers.mark(target, n.d.Clock.Now().Add(n.cfg.LeaseTTL))
+		}
 		n.cnt.misdirected.Add(1)
 		n.routes.drop(shardKey{bucket, idx})
 		return relayMisdirected

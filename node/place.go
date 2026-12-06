@@ -162,7 +162,15 @@ func (n *Node) place(ctx context.Context, vol uint64) ([]placeDisk, error) {
 		if err != nil {
 			return nil, err
 		}
-		cands = eligibleDisks(disks, live, n.cfg.PlaceCutoff, n.placementSuspect(now))
+		// A node that is shutting down takes no new replica (its owners would
+		// only have to seal the volume again).
+		stay := live[:0:0]
+		for _, ni := range live {
+			if !(ni.ID == n.nodeID && n.leaving.Load()) && !n.leavers.is(ni.ID, now) {
+				stay = append(stay, ni)
+			}
+		}
+		cands = eligibleDisks(disks, stay, n.cfg.PlaceCutoff, n.placementSuspect(now))
 		for i := range cands {
 			if d := n.byID[cands[i].ID]; d != nil { // our own disks: the live count, not the last heartbeat
 				d.mu.Lock()

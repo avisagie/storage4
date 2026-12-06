@@ -82,11 +82,17 @@ func (n *Node) put(ctx context.Context, b catalogue.Bucket, name string, r putRe
 		}
 	}
 	entry := volume.Entry{Name: name, SHA256: r.sha, Metadata: r.meta, Payload: r.payload}
-	for attempt := 0; attempt < 3; attempt++ {
+	// Three failed attempts of its own end the request. A volume another
+	// request just closed is not a failure of this one (several writers on a
+	// shard whose replica host is leaving all see it): it costs a pass, not an
+	// attempt; maxPasses bounds the passes.
+	const maxAttempts, maxPasses = 3, 12
+	for attempt, pass := 0, 0; attempt < maxAttempts && pass < maxPasses; pass++ {
 		n.makeRoom(ctx)
 		ov, err := sh.writable(ctx)
 		if errors.Is(err, errReplicaCreate) {
 			n.cnt.appendRetries.Add(1)
+			attempt++
 			continue // the failing disk is suspect now; place on other disks
 		}
 		if err != nil {
@@ -101,10 +107,12 @@ func (n *Node) put(ctx context.Context, b catalogue.Bucket, name string, r putRe
 			ov.omap.Put(name, nameindex.OpenEntry{Loc: loc, SHA256: r.sha})
 			return true, nil
 		case errors.Is(err, errVolumeFull):
+			attempt++
 			if err := sh.sealOpen(ctx, ov, "full"); err != nil {
 				return false, err
 			}
 		case errors.Is(err, errReplicaFailed):
+			attempt++
 			n.d.Alarms.Raise(AlarmReplicaUnavailable, Critical, "append failed on a replica; volume sealed")
 			n.cnt.appendRetries.Add(1)
 			for _, r := range ov.bad {
@@ -121,7 +129,13 @@ func (n *Node) put(ctx context.Context, b catalogue.Bucket, name string, r putRe
 			_ = sh.sealOpen(ctx, ov, "lease expired")
 			return false, err
 		case errors.Is(err, errVolumeClosed):
-			// Another request is sealing it; take the next volume.
+			// Another request is sealing it. Queue on the shard's lock the same
+			// way (sealOpen does nothing if that request got there first), so
+			// the next pass finds the next volume instead of spinning on this
+			// one; no attempt of ours is used.
+			if err := sh.sealOpen(ctx, ov, "closed"); err != nil {
+				return false, err
+			}
 		default:
 			return false, fmt.Errorf("append: %w", err)
 		}

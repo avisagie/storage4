@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"storage4/catalogue"
@@ -104,6 +105,11 @@ type Node struct {
 	reqMu    sync.RWMutex
 	stopping bool
 	inflight sync.WaitGroup
+	// leaving: Stop has begun handing the shards over. The node takes no new
+	// lease, opens no volume and is not chosen for new shards, but still
+	// serves requests (docs/handover.md §12 item 8).
+	leaving atomic.Bool
+	leavers leaverSet // peers that said they are leaving
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -544,8 +550,10 @@ func (n *Node) maintain() {
 }
 
 func (n *Node) tick(ctx context.Context) {
-	n.retryDeferred(ctx)
-	n.finishTakeovers(ctx)
+	if !n.leaving.Load() { // a leaving node takes no lease back
+		n.retryDeferred(ctx)
+		n.finishTakeovers(ctx)
+	}
 	now := n.d.Clock.Now()
 	n.mu.Lock()
 	shards := make([]*shard, 0, len(n.shards))
@@ -631,15 +639,39 @@ func (n *Node) Stop(ctx context.Context) error {
 		return nil
 	}
 	n.stopped = true
-	n.reqMu.Lock()
-	n.stopping = true
-	n.reqMu.Unlock()
 	var first error
 	keep := func(err error) {
 		if err != nil && first == nil {
 			first = err
 		}
 	}
+	// Hand the shards over first, drain after (docs/handover.md §12 item 8).
+	// The node keeps serving while it does: a write to a shard whose turn has
+	// come waits on the shard's lock, then goes to the next owner. The drain
+	// below then does not hold up anyone's handover (one slow upload used to
+	// delay every shard).
+	n.leaving.Store(true)
+	n.mu.Lock()
+	handover := make([]*shard, 0, len(n.shards))
+	for _, sh := range n.shards {
+		handover = append(handover, sh)
+	}
+	n.mu.Unlock()
+	sort.Slice(handover, func(i, j int) bool {
+		a, b := handover[i], handover[j]
+		if a.bucket != b.bucket {
+			return a.bucket < b.bucket
+		}
+		return a.idx < b.idx
+	})
+	for _, sh := range handover {
+		sh.mu.Lock()
+		keep(sh.handOverLocked(ctx))
+		sh.mu.Unlock()
+	}
+	n.reqMu.Lock()
+	n.stopping = true
+	n.reqMu.Unlock()
 	if n.srv != nil {
 		keep(n.srv.Shutdown(ctx))
 	}
@@ -670,6 +702,7 @@ func (n *Node) Stop(ctx context.Context) error {
 	n.mu.Unlock()
 	for _, sh := range shards {
 		sh.mu.Lock()
+		sh.handedOver = true
 		sh.retryPendingLocked(ctx) // best effort: a restart seals what is left
 		if sh.open != nil {
 			// A lost lease or a deleted bucket leaves the volume for the

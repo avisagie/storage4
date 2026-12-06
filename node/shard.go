@@ -17,6 +17,10 @@ import (
 )
 
 var (
+	// errHandedOver: this node is leaving and no longer writes the shard
+	// (docs/handover.md §12 item 8). A client request is relayed to the next
+	// owner, a forwarded one answers 421.
+	errHandedOver = errors.New("node: shard handed over, node is leaving")
 	// errNoSuchName: no version of the name exists (HTTP 404).
 	errNoSuchName = errors.New("node: no such name")
 	// errNoReplicaSet: fewer than ReplicaCount usable disks (503).
@@ -99,6 +103,8 @@ type shard struct {
 	// leased shard re-reads it from tick every LeaseTTL, to see replica
 	// states others recorded (docs/handover.md §6).
 	refreshedAt time.Time
+	// handedOver: Stop handed the shard over; writes are refused.
+	handedOver bool
 }
 
 // loadLocked reads the shard's volumes once.
@@ -181,6 +187,9 @@ func (sh *shard) acquireLocked(ctx context.Context) error {
 		} else {
 			return err
 		}
+	}
+	if sh.handedOver || n.leaving.Load() {
+		return errHandedOver // a leaving node takes no new lease
 	}
 	l, err := n.d.Catalogue.AcquireShard(ctx, sh.bucket, sh.idx, n.nodeID, ttl)
 	if err != nil {
@@ -380,7 +389,36 @@ func (sh *shard) takeOverOrphansLocked(ctx context.Context) {
 func (sh *shard) leaseOnly(ctx context.Context) error {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
+	if sh.handedOver {
+		return errHandedOver
+	}
 	return sh.acquireLocked(ctx)
+}
+
+// handOverLocked gives the shard up for a clean Stop: no more writes here,
+// the open volume sealed (the lease is still held, so nobody else writes the
+// shard before it is), the lease released. A shard with fenced foreign
+// volumes keeps its lease for phase B (Stop finishes it, then releases).
+// Idempotent. The shard's lock is what makes a request that arrives meanwhile
+// wait, and then find the shard free.
+func (sh *shard) handOverLocked(ctx context.Context) error {
+	sh.handedOver = true
+	sh.retryPendingLocked(ctx) // best effort: a restart seals what is left
+	var first error
+	if sh.open != nil {
+		// A lost lease or a deleted bucket leaves the volume for the next
+		// lease holder (or GC) to seal; that is not a Stop failure.
+		if err := sh.sealOpenLocked(ctx, sh.open, "stop"); err != nil && !errors.Is(err, catalogue.ErrLeaseLost) &&
+			!errors.Is(err, catalogue.ErrBucketDeleted) && !errors.Is(err, errLeaseUnavailable) {
+			first = err
+		}
+	}
+	if len(sh.fenced) == 0 {
+		if err := sh.releaseLocked(ctx); err != nil && !errors.Is(err, catalogue.ErrBucketDeleted) && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 // writable returns the shard's open volume, taking the lease and opening a
@@ -388,8 +426,17 @@ func (sh *shard) leaseOnly(ctx context.Context) error {
 func (sh *shard) writable(ctx context.Context) (*openVolume, error) {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
+	if sh.handedOver {
+		return nil, errHandedOver
+	}
 	if err := sh.acquireLocked(ctx); err != nil {
 		return nil, err
+	}
+	if sh.open == nil && sh.n.leaving.Load() {
+		// The volume ended (full, replica failure) while the node is leaving:
+		// no new one; hand the shard over now instead of waiting for Stop's turn.
+		_ = sh.handOverLocked(ctx)
+		return nil, errHandedOver
 	}
 	if sh.open == nil {
 		// Fenced before the new owner writes (CLAUDE.md, handover): a fence

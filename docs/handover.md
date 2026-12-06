@@ -98,10 +98,11 @@ Phase B takes seconds per GiB.
 - **Restart with a taken shard.** `recoverAll` acquires the lease of each shard with a leftover. If another node holds it (`ErrLeaseHeld`), that holder recovers the volume (§4).
   - The restarted node skips the shard; it no longer fails `Start` there.
   - It does not defer the shard either: it is no longer its owner.
-- **Clean `Stop` (option 4).**
-  - `Stop` already seals and releases every lease before `Goodbye`.
-  - New: from the moment `Stop` begins, a forwarded request answers `421` (not `503`). The forwarder re-resolves once with a fresh catalogue read and does not cache the stopping node.
-  - The shard is free at once (lease released, volumes sealed), so a deploy costs at most one extra hop per request and no `LeaseTTL` wait.
+- **Clean `Stop` (option 4), revised 2026-12-06 (§12 item 8): hand over first, drain after.**
+  - `Stop` sets the node *leaving*, then seals and releases the shards one by one, and only then closes the gate and drains in-flight requests. One slow upload no longer holds up anyone's handover.
+  - A write to a handed-over shard is relayed to the next owner (client request, buffered body) or answers `421` + `X-Storage4-Leaving` (peer request). A request arriving while its shard is being handed over waits on the shard's lock.
+  - A leaving node takes no lease, opens no volume, is not chosen for new shards, and its replica service refuses new replicas; peers that see the header avoid it for `LeaseTTL`.
+  - After the gate: a forwarded request answers `421` (not `503`); once `Stop` has finished, a forward is refused (`transport.ErrRefused`) and the forwarder re-resolves.
 - **Volume-list refresh.** A leased shard refreshes its cached volume list from tick every `LeaseTTL`.
   - Today it reads the list only at lease acquisition, so replica states set by others (a host marking `lost`, later `erase_stale`, milestone 8) were never seen.
   - Non-holders keep refreshing on every lookup (7c).
@@ -181,6 +182,13 @@ Each step: tests in the same change, `make check`, a 4000-seed sweep, an `mvp-pl
 6. **Late forwarded requests (raised during step 1): option (a), approved.** A forwarded client request that the network delivers late could otherwise land after a newer acknowledged write and make an old version the latest again. Forwarded requests carry a deadline (the forwarder's clock plus the forward timeout); the owner refuses an expired one. Skew makes the bound approximate; the deadline is checked against the owner's clock with the clock-offset bound of §5 in mind. Until it is built, the simulator delays only internal replica traffic.
 7. **Invariant 11 judged by the executing node's clock: approved.** With clock offsets, nodes disagree near a lease expiry (lease expiry is judged by the caller's clock, `docs/catalogue.md` rule 2). The simulator now asks "who holds the lease as the node that executed the request sees it"; with zero offsets this is the old check. Found by seed 110: a fully sealed shard whose lease had expired by the clocks of both the holder and the reader, but not by the simulator's base clock.
 
+8. **Hand over first, drain after (2026-12-06, approved).** A clean `Stop` used to drain every in-flight request before it sealed and released anything, so one slow upload held up the handover of every shard and new writes to a leased shard failed until then. Now (§6 revised): `Stop` first sets the node to *leaving*, then hands over its shards one by one (`handOverLocked`: mark the shard handed over, seal the open volume, release the lease), and only then closes the gate and drains.
+   - Leaving: a node acquires no new lease and opens no volume, and it is not chosen for a new shard (by itself, or by peers that were told).
+   - A write that reaches a handed-over shard is not failed. From a client it is relayed to the next owner with its already-buffered body (one hop; multipart bodies are rebuilt from metadata and file). Forwarded by a peer, it answers `421` with `X-Storage4-Leaving`, and the peer re-resolves, avoids the leaving node for a while, and retries.
+   - The shard's own lock is the wait: a request arriving while its shard is being handed over blocks until the lease is released, then finds the next owner. The only cost is a little latency, never a `503` and never a retry herd.
+   - The safety argument is unchanged: the volume is sealed before the lease is released, so no other node writes the shard before the old volume is sealed (a stronger condition than the fence of §4). Only the order inside `Stop` changes.
+   - **Principle (repeated by the human, 2026-12-06): write availability is important.** Where a design choice trades a brief delay for a failed write, take the delay; where a retry herd is possible, spread or avoid it.
+
 ## 13. As built
 
 **Step 1 (partial) and step 4, 2026-12-03.**
@@ -219,3 +227,12 @@ Each step: tests in the same change, `make check`, a 4000-seed sweep, an `mvp-pl
 - Phase B in `Stop` (closes the step 3 deviation): `Stop` runs `finishTakeovers` before sealing and releasing, so fenced foreign volumes are left sealed and readable, not uncertain until the next holder fences again. Best effort; what fails stays for the next holder. Test `TestStopFinishesPendingTakeover`.
 - Volume-list refresh: a leased shard re-reads its volume list from tick when the last read is `LeaseTTL` old (`shard.refreshedAt`), so replica states recorded by others reach the holder. Test `TestLeasedShardRefreshesVolumeList`.
 - 4000 plain and 2×1000 racy seeds clean. No simulator change: the sim's kills go through `Stop` with the catalogue cut, and clean stops were already covered.
+
+**Step 5, second part: hand over first, drain after, 2026-12-06 (§12 item 8).**
+- `Stop` order: `leaving` → `handOverLocked` per shard (mark handed over, seal, release; a shard with fenced volumes keeps its lease for phase B) → gate (`stopping`) → drain → the rest as before. Shards are handed over one after another, not in parallel (the sim's plain seeds stay deterministic); a request for a shard whose turn has not come keeps being served.
+- Requests: `errHandedOver` from `leaseOnly`/`writable`/`acquireLocked`. A client PUT is relayed with its buffered body (`relayHandedOver`; a multipart body is rebuilt under the memory budget); a peer's request gets `421` + `transport.LeavingHeader`; the forwarder marks the peer in `leaverSet` for `LeaseTTL`, and the allocation policy and replica placement skip marked peers (and the leaving node itself). Replica traffic of a leaving node carries the header too, so owners stop placing new replicas on it.
+- Found by the tests on the way (write availability, same principle):
+  - New volumes placed a replica on the leaving node, whose service refused it; the three attempts went to its three disks. Fixed by the placement filter above (`TestSlowUploadDoesNotHoldUpHandover` fails without it).
+  - With several writers on one shard, an open volume with a failed replica host stayed the shard's open volume until the request that saw the failure got the shard lock; the others used up their attempts on `errVolumeClosed` (spinning). Now such a request queues on the lock by calling `sealOpen` (a no-op if the other request got there first) and the pass costs no attempt (`maxPasses` 12, three attempts of its own). 65 of 200 runs of `TestWritesDuringCleanStopNeverFail` fail without it.
+- Tests: `TestSlowUploadDoesNotHoldUpHandover` (a slow multipart upload holds the drain; three writes through other nodes succeed meanwhile; the upload is relayed with its metadata), `TestWritesDuringCleanStopNeverFail` (four writers through another node while the owner stops: no `503`; 300 runs under `-race` clean).
+- Racy seed 46 fails about once in 10–75 runs with invariant 4 (open volumes of one shard on two nodes) at a `CATCUT` step end. It reproduces on the step-5 commit before this change, so it is not caused by it; not investigated yet (suspect: the zombie owner's lease-drop tick timing against the step-end check).

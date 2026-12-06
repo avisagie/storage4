@@ -14,6 +14,7 @@ import (
 	"storage4/format"
 	"storage4/nameindex"
 	"storage4/names"
+	"storage4/transport"
 	"storage4/volume"
 )
 
@@ -136,6 +137,11 @@ var (
 
 func (n *Node) serveReplica(w http.ResponseWriter, r *http.Request) {
 	verb := strings.TrimPrefix(r.URL.Path, replicaPrefix)
+	if n.leaving.Load() {
+		// Owners avoid this node for new replicas while it shuts down
+		// (docs/handover.md §12 item 8).
+		w.Header().Set(transport.LeavingHeader, "1")
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes*4+1))
 	if err != nil {
 		replicaFail(w, err)
@@ -235,6 +241,9 @@ func (n *Node) hostCreate(r *http.Request, d *localDisk, k hostKey, body []byte)
 	maxSize, err3 := headerInt(r, hdrMaxSize)
 	if !ok || err1 != nil || err2 != nil || err3 != nil {
 		return nil, errHostBadRequest
+	}
+	if n.leaving.Load() {
+		return nil, &replicaError{http.StatusServiceUnavailable, "node is leaving"}
 	}
 	if !d.placeable(n.d.Clock.Now()) {
 		return nil, &replicaError{http.StatusServiceUnavailable, "disk takes no new volumes"}

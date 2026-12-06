@@ -42,6 +42,10 @@ func (n *Node) replicaCall(ctx context.Context, host catalogue.NodeID, verb stri
 		return 0, nil, fmt.Errorf("%w: %s: %w", errReplicaRemote, verb, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.Header.Get(transport.LeavingHeader) != "" {
+		// The host is shutting down: place no new volume on it for a while.
+		n.leavers.mark(host, n.d.Clock.Now().Add(n.cfg.LeaseTTL))
+	}
 	out, err := io.ReadAll(io.LimitReader(resp.Body, maxRequestBytes*2+1))
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w: %s: %w", errReplicaRemote, verb, err)

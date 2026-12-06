@@ -56,6 +56,10 @@ type Transport interface {
 // node ID in decimal. Only the internal listener honours it.
 const ForwardedHeader = "X-Storage4-Forwarded"
 
+// LeavingHeader marks a 421 from a node that is shutting down: do not send it
+// new work for a while (docs/handover.md §12 item 8).
+const LeavingHeader = "X-Storage4-Leaving"
+
 // DeadlineHeader carries the time (Unix milliseconds, the forwarder's clock)
 // after which the forwarder has given up on a relayed client request. The
 // receiver refuses a request that arrives later, so a late delivery can never

@@ -13,6 +13,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
@@ -49,6 +50,7 @@ func (n *Node) enter(w http.ResponseWriter, misdirect bool) bool {
 	n.reqMu.RLock()
 	defer n.reqMu.RUnlock()
 	if n.stopping {
+		w.Header().Set(transport.LeavingHeader, "1")
 		if misdirect {
 			n.cnt.misdirected.Add(1)
 			plain(w, http.StatusMisdirectedRequest, "stopping")
@@ -196,6 +198,14 @@ func (n *Node) fail(w http.ResponseWriter, err error) {
 		// resolve again instead of failing the client's request.
 		n.cnt.misdirected.Add(1)
 		plain(w, http.StatusMisdirectedRequest, "misdirected")
+	case errors.Is(err, errHandedOver) && peerOnly(w):
+		// This node is leaving: the sender resolves again (the shard's lease
+		// is already released) and avoids us for a while.
+		n.cnt.misdirected.Add(1)
+		w.Header().Set(transport.LeavingHeader, "1")
+		plain(w, http.StatusMisdirectedRequest, "leaving")
+	case errors.Is(err, errHandedOver):
+		retryLater(w, http.StatusServiceUnavailable, "unavailable") // nobody else to take it
 	case errors.Is(err, errBadRequest):
 		plain(w, http.StatusBadRequest, "bad request")
 	case errors.Is(err, errTooLarge):
@@ -381,6 +391,9 @@ func (n *Node) handlePut(ctx context.Context, w http.ResponseWriter, r *http.Req
 	}
 	n.cnt.bytesIn.Add(uint64(len(req.payload)))
 	stored, err := n.put(ctx, b, name, req)
+	if errors.Is(err, errHandedOver) && !peerOnly(w) && n.relayHandedOver(w, r, bucket, name, &req, multipartBody, params["boundary"]) {
+		return
+	}
 	if err != nil {
 		n.cnt.putsRejected.Add(1)
 		n.fail(w, err)
@@ -394,6 +407,57 @@ func (n *Node) handlePut(ctx context.Context, w http.ResponseWriter, r *http.Req
 		n.cnt.putsDeduplicated.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}
+}
+
+// relayHandedOver serves a client PUT the local handler could not store
+// because this node is leaving: the request, whose body is already buffered
+// and validated, goes to the next owner (one hop, as for any request).
+// Multipart bodies are rebuilt from metadata and file under the memory budget.
+// It reports whether it answered; false leaves the answer to the caller (503).
+func (n *Node) relayHandedOver(w http.ResponseWriter, r *http.Request, bucket, name string, req *putRequest, multipartBody bool, boundary string) bool {
+	pb := &pendingBody{loaded: true}
+	if multipartBody {
+		extra := int64(len(req.payload)+len(req.meta)) + 1024
+		if !n.budget.tryAcquire(extra) {
+			return false
+		}
+		pb.reserved = extra
+		var buf bytes.Buffer
+		buf.Grow(int(extra))
+		mw := multipart.NewWriter(&buf)
+		if err := mw.SetBoundary(boundary); err != nil {
+			pb.free(n)
+			return false
+		}
+		part := func(field string, data []byte) error {
+			h := textproto.MIMEHeader{}
+			h.Set("Content-Disposition", `form-data; name="`+field+`"`)
+			pw, err := mw.CreatePart(h)
+			if err == nil {
+				_, err = pw.Write(data)
+			}
+			return err
+		}
+		var err error
+		if len(req.meta) > 0 {
+			err = part("metadata", req.meta)
+		}
+		if err == nil {
+			err = part("file", req.payload)
+		}
+		if err == nil {
+			err = mw.Close()
+		}
+		if err != nil {
+			pb.free(n)
+			return false
+		}
+		pb.data = buf.Bytes()
+	} else {
+		pb.data = req.payload
+	}
+	defer pb.free(n)
+	return n.route(w, r, bucket, name, false, pb)
 }
 
 // readBody reads a body of at most limit bytes into one buffer of hint+1 bytes

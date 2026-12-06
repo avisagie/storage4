@@ -622,6 +622,8 @@ func (n *Node) Stop(ctx context.Context) error // drain, seal open volumes, rele
 
 ## Open threads
 
+- **Principle: write availability is important** (human, restated 2026-12-06). Prefer a short wait over a failed write, no retry herds, and handover that does not depend on the slowest request. See `docs/handover.md` §12 item 8.  The unfenceable-owner case below is one open instance.
+
 - Node/drive sizing for small / medium / large deployments; server count vs eventual EC failure domains.
 - Default S per deployment; guidance for per-bucket S (busy vs late-data-heavy classes).
 - Shard lease duration and grace; acceptable handover time; whether a warm standby owner is ever needed.
