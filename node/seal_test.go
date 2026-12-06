@@ -84,7 +84,7 @@ func (r *rig) ticks(t *testing.T, n int) {
 	t.Helper()
 	for range n {
 		eventually(t, "maintenance loop waiting", func() bool { return r.clk.Waiters() >= 1 })
-		r.clk.Advance(10 * time.Second)
+		r.clk.Advance(r.n.cfg.LeaseTTL / 3) // one maintenance period
 	}
 }
 

@@ -22,7 +22,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.DefaultShards != 4 || c.MemoryBudget != 256<<20 || c.LeaseTTL != 30*time.Second ||
+	if c.DefaultShards != 4 || c.MemoryBudget != 256<<20 || c.LeaseTTL != 10*time.Second ||
 		c.VolumeMaxSize != 1<<30 || c.VolumeIdle != time.Hour || c.MaxOpenVolumes != 64 {
 		t.Fatalf("defaults: %+v", c)
 	}

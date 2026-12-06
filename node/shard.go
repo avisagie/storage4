@@ -222,6 +222,9 @@ func (sh *shard) renewedLocked(now time.Time) {
 
 // unleasedLocked forgets the lease locally.
 func (sh *shard) unleasedLocked() {
+	if sh.leased {
+		sh.n.noteUnreleased(shardKey{sh.bucket, sh.idx}, sh.lease)
+	}
 	sh.leased = false
 	sh.leaseUntil.Store(0)
 	sh.fenced = nil

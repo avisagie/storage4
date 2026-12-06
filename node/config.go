@@ -43,7 +43,7 @@ type Config struct {
 	// MemoryBudget bounds the bytes of buffered request bodies (default
 	// 256 MiB; at least MaxFileSize + MaxMetadataSize).
 	MemoryBudget int64
-	// LeaseTTL is the shard lease TTL (default 30 s); renewed every TTL/3.
+	// LeaseTTL is the shard lease TTL (default 10 s); renewed every TTL/3, and by every heartbeat (docs/handover.md §7).
 	LeaseTTL time.Duration
 	// VolumeMaxSize seals an open volume at this size (default 1 GiB, at
 	// most volume.MaxVolumeSize).
@@ -97,7 +97,7 @@ func (c Config) withDefaults() (Config, error) {
 		return c, fmt.Errorf("%w: MemoryBudget %d is below one maximal request", ErrConfig, c.MemoryBudget)
 	}
 	if c.LeaseTTL == 0 {
-		c.LeaseTTL = 30 * time.Second
+		c.LeaseTTL = 10 * time.Second
 	}
 	if c.LeaseTTL < 0 {
 		return c, fmt.Errorf("%w: negative LeaseTTL", ErrConfig)

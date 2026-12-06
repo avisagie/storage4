@@ -19,7 +19,7 @@ Status: implemented 2026-11-05 (`catalogue/`, `catalogue/mem`, `catalogue/sqlcat
 ## Rules the interface bakes in
 
 1. **Fencing, not clocks, protects data.** A shard lease carries a monotonic `Generation`. Every catalogue write by an owner (open volume, begin/finish seal, add erasures) is a single compare-and-set on `(node, generation, not expired)`. Replicas independently reject stale volume epochs. A skewed clock can therefore delay or hasten a handover but can never let two owners ack writes.
-2. **Time comes from the injected `Clock`** (milliseconds stored as `bigint`), never from the database's `now()`. This keeps PostgreSQL, SQLite and the fake identical, and lets `sim/` use virtual time. Cost: lease expiry depends on node clock skew (seconds, against 30 s leases); acceptable because of rule 1.
+2. **Time comes from the injected `Clock`** (milliseconds stored as `bigint`), never from the database's `now()`. This keeps PostgreSQL, SQLite and the fake identical, and lets `sim/` use virtual time. Cost: lease expiry depends on node clock skew (seconds, against 10 s leases); acceptable because of rule 1.
 3. **Generation, volume number and epoch only move forward.** The shard row is permanent (never deleted on release), so they cannot rewind. `ReleaseShard` clears the holder, keeps the row.
 4. **Leases are plain transactions** (single-statement compare-and-set with `RETURNING`): no advisory locks, no `SKIP LOCKED`, so all three implementations pass the same suite.
 5. **A catalogue outage fails writes** (`ErrUnavailable`): no lease can be granted or renewed. Reads of cached data are the node's business.
@@ -35,7 +35,7 @@ The Go interface in `catalogue/catalogue.go` is the source of truth (every metho
 | `Leases` | `AcquireShard`, `RenewShard`, `ReleaseShard`, `ShardOwner` |
 | `Volumes` | `OpenVolume(lease, OpenParams)`, `BeginSeal`, `FinishSeal`, `GetVolume`, `ListShardVolumes` (newest volume number first), `ListDiskVolumes`, `ListNodeUnsealedVolumes` (open or sealing volumes owned by a node, by volume ID; added 2026-12-03, human-approved), `SetReplicaState`, `AddReplica` |
 | `Erasures` | `AddErasures`, `ShardErasures`, `PendingErasures`, `MarkErasureApplied`, `ListErasures` (paged export) |
-| `Cluster` | `AssignNodeID`, `RegisterDisk`, `SetDiskState`, `Heartbeat`, `Goodbye` (clean shutdown frees the node ID at once; added 2026-11-05), `LiveNodes`, `Disks` |
+| `Cluster` | `AssignNodeID`, `RegisterDisk`, `SetDiskState`, `Heartbeat` (with `NodeBeat.LeaseTTL > 0` it also extends the node's unexpired shard leases to now + LeaseTTL, in the same transaction; never shortens, never revives an expired lease, nothing extended when the beat is refused; 7d step 6), `Goodbye` (clean shutdown frees the node ID at once; added 2026-11-05), `LiveNodes`, `Disks` |
 
 Details settled while writing the contract suite (all enforced by `cattest`):
 - `OpenVolume` requires the volume ID's node part to equal the lease holder's node ID, distinct registered **active** disks, and `CipherID` equal to the bucket's. Refusals consume no volume number.

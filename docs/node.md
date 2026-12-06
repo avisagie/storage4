@@ -25,7 +25,7 @@ type Config struct {
     Token        string        // shared bearer token (api.md §4); compared in constant time (both sides hashed)
     DefaultShards int          // implicit bucket creation (default 4)
     MemoryBudget int64         // bytes of buffered request bodies (default 256 MiB, must be >= 100 MiB + metadata)
-    LeaseTTL     time.Duration // 30 s; renewed every TTL/3
+    LeaseTTL     time.Duration // 10 s; renewed every TTL/3 and by every heartbeat
     VolumeMaxSize int64        // open-volume size cap (default 1 GiB)
     VolumeIdle   time.Duration // seal after this long without a write (default 1 h)
     MaxOpenVolumes int         // 64; LRU seal beyond it
@@ -114,7 +114,7 @@ The result is `{locator, sha256, volume number}`; metadata is read from the reco
 
 (Milestone 7c changes recovery for replicas on other nodes: unreachable replicas, deferred recovery retried from `tick`; see `docs/replication.md` §13, step 4.)
 
-- First write to (bucket, shard): `AcquireShard` (TTL 30 s); a renewal loop renews at TTL/3. A renewal failure raises `shard-lease-lost`, stops accepting writes for the shard (`503`), seals its open volumes as far as the fence allows, and drops the lease. Before each append batch the committer checks that the lease has at least TTL/3 left on the injected clock; otherwise `503`. Idle shards (no open and no pending volume) release their lease.
+- First write to (bucket, shard): `AcquireShard` (TTL 10 s since 7d step 6); every heartbeat extends all of the node's leases, and a per-shard renewal at TTL/3 is the fallback. A renewal failure raises `shard-lease-lost`, stops accepting writes for the shard (`503`), seals its open volumes as far as the fence allows, and drops the lease. Before each append batch the committer checks that the lease has at least TTL/3 left on the injected clock; otherwise `503`. Idle shards (no open and no pending volume) release their lease.
 - **Start**: find the volumes this node owns (node part of the volume ID) that are open or sealing (since 7c by listing every shard, as an owned volume may have no replica on this node's disks), acquire the shard lease, seal as in §6 (minimum committed length over the replicas that answer, local or remote), write indexes, `FinishSeal`, release leases. Only then does `Start` return. If no replica of a leftover answers, or replicas are readable but none can be sealed, the volume is **not** recorded as empty and `Start` does **not** fail: the shard is deferred, `tick` retries, lookups that could reach the volume answer `503` (decided 2026-12-03; `docs/replication.md` §13). Cost is bounded by the open-volume cap and size cap. Leftover empty files from a crash before registration are ignored.
 - **Stop(ctx)**: first hand the shards over (the node is *leaving*: seal each open volume, release its lease; writes to a handed-over shard go to the next owner, `docs/handover.md` §12 item 8), then refuse new requests (forwarded object requests with `421`), drain in-flight ones, finish pending takeovers (phase B), seal what is left (same procedure as a crash recovery would do), release leases, close handles, say `Goodbye`, deregister from the transport last, join every goroutine. A leak test checks it.
 - Reads of sealed volumes need no lease. Zombie-owner reads after a lost lease stay an accepted open thread.

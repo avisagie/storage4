@@ -42,7 +42,7 @@ var _ catalogue.Catalogue = (*Catalogue)(nil)
 // the schema; Meta reports ErrNotInitialised on an empty database.
 func New(sdb *sql.DB, d db.Dialect, clk clock.Clock, o catalogue.Options) *Catalogue {
 	if o.NodeTTL <= 0 {
-		o.NodeTTL = 30 * time.Second
+		o.NodeTTL = 10 * time.Second
 	}
 	return &Catalogue{db: sdb, d: d, clk: clk, nodeTTL: o.NodeTTL}
 }

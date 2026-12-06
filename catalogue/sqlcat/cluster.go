@@ -87,7 +87,7 @@ func (c *Catalogue) SetDiskState(ctx context.Context, id catalogue.DiskID, s cat
 }
 
 func (c *Catalogue) Heartbeat(ctx context.Context, n catalogue.NodeBeat, disks []catalogue.DiskBeat) (catalogue.Meta, error) {
-	if len(n.Version) < 1 || len(n.Version) > 128 || n.OwnedVolumes < 0 {
+	if len(n.Version) < 1 || len(n.Version) > 128 || n.OwnedVolumes < 0 || n.LeaseTTL < 0 {
 		return catalogue.Meta{}, catalogue.ErrInvalidArgument
 	}
 	var meta catalogue.Meta
@@ -126,6 +126,16 @@ func (c *Catalogue) Heartbeat(ctx context.Context, n catalogue.NodeBeat, disks [
 			seen_ms = excluded.seen_ms`,
 			int(n.ID), inst, n.Addr, n.Version, n.Compat, n.OwnedVolumes, now); err != nil {
 			return err
+		}
+		if n.LeaseTTL > 0 {
+			// One statement for all of the node's unexpired leases. No index
+			// on lease_node yet: the shards table is small (buckets x S);
+			// add one with a migration when it is not.
+			if _, err := c.exec(ctx, tx, `UPDATE shards SET lease_expires_ms = ?
+				WHERE lease_node = ? AND lease_expires_ms > ? AND lease_expires_ms < ?`,
+				now+n.LeaseTTL.Milliseconds(), int(n.ID), now, now+n.LeaseTTL.Milliseconds()); err != nil {
+				return err
+			}
 		}
 		for _, b := range disks {
 			if _, err := c.exec(ctx, tx, "UPDATE disks SET capacity_bytes = ?, used_bytes = ?, open_volumes = ?, seen_ms = ? WHERE disk_id = ?",

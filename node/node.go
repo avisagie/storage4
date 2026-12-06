@@ -110,6 +110,12 @@ type Node struct {
 	// serves requests (docs/handover.md §12 item 8).
 	leaving atomic.Bool
 	leavers leaverSet // peers that said they are leaving
+	// unreleased: leases this node forgot locally whose row in the catalogue
+	// may still be ours. A heartbeat extends every lease of the node, so such
+	// a row would never expire: tick keeps releasing it until the catalogue
+	// says it is gone (docs/handover.md §7).
+	relMu      sync.Mutex
+	unreleased map[shardKey]catalogue.Lease
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -344,8 +350,47 @@ func (sh *shard) releaseLocked(ctx context.Context) error {
 	if !sh.leased {
 		return nil
 	}
+	l := sh.lease
 	sh.unleasedLocked()
-	return sh.n.d.Catalogue.ReleaseShard(ctx, sh.lease)
+	err := sh.n.d.Catalogue.ReleaseShard(ctx, l)
+	if err == nil {
+		sh.n.clearUnreleased(shardKey{sh.bucket, sh.idx}, l)
+	}
+	return err
+}
+
+func (n *Node) noteUnreleased(k shardKey, l catalogue.Lease) {
+	n.relMu.Lock()
+	defer n.relMu.Unlock()
+	if n.unreleased == nil {
+		n.unreleased = map[shardKey]catalogue.Lease{}
+	}
+	n.unreleased[k] = l
+}
+
+func (n *Node) clearUnreleased(k shardKey, l catalogue.Lease) {
+	n.relMu.Lock()
+	defer n.relMu.Unlock()
+	if n.unreleased[k] == l {
+		delete(n.unreleased, k)
+	}
+}
+
+// retryReleases releases leases the node forgot but may still hold in the
+// catalogue. A release of a lease that is not current is a no-op that
+// succeeds, so an entry goes away at the first answer.
+func (n *Node) retryReleases(ctx context.Context) {
+	n.relMu.Lock()
+	todo := make(map[shardKey]catalogue.Lease, len(n.unreleased))
+	for k, l := range n.unreleased {
+		todo[k] = l
+	}
+	n.relMu.Unlock()
+	for k, l := range todo {
+		if err := n.d.Catalogue.ReleaseShard(ctx, l); err == nil || errors.Is(err, catalogue.ErrBucketDeleted) {
+			n.clearUnreleased(k, l)
+		}
+	}
 }
 
 // shardOf returns the node's state for (bucket, shard index).
@@ -550,6 +595,12 @@ func (n *Node) maintain() {
 }
 
 func (n *Node) tick(ctx context.Context) {
+	n.retryReleases(ctx)
+	// The heartbeat first: it extends the node's shard leases, so the
+	// per-shard renewals below are due only when it did not (docs/handover.md §7).
+	if err := n.heartbeat(ctx); err != nil {
+		n.d.Logger.Warn("heartbeat failed", "err", err)
+	}
 	if !n.leaving.Load() { // a leaving node takes no lease back
 		n.retryDeferred(ctx)
 		n.finishTakeovers(ctx)
@@ -590,9 +641,6 @@ func (n *Node) tick(ctx context.Context) {
 		d.store.CloseIdle()
 	}
 	_ = n.refreshDiskStates(ctx)
-	if err := n.heartbeat(ctx); err != nil {
-		n.d.Logger.Warn("heartbeat failed", "err", err)
-	}
 }
 
 func (n *Node) heartbeat(ctx context.Context) error {
@@ -602,9 +650,14 @@ func (n *Node) heartbeat(ctx context.Context) error {
 		beats = append(beats, catalogue.DiskBeat{ID: d.id, OpenVolumes: d.open})
 		d.mu.Unlock()
 	}
+	// The beat also extends every unexpired shard lease of this node in the
+	// catalogue (NodeBeat.LeaseTTL), so the per-shard renewals are only the
+	// fallback. The clock is read before the call, as for any renewal.
+	t0 := n.d.Clock.Now()
 	m, err := n.d.Catalogue.Heartbeat(ctx, catalogue.NodeBeat{
 		ID: n.nodeID, Instance: n.instance, Addr: n.advertisedAddr(),
-		Version: n.cfg.Version, Compat: compatLevel, OwnedVolumes: len(n.openVolumes())}, beats)
+		Version: n.cfg.Version, Compat: compatLevel, OwnedVolumes: len(n.openVolumes()),
+		LeaseTTL: n.cfg.LeaseTTL}, beats)
 	if err != nil {
 		if errors.Is(err, catalogue.ErrUnavailable) {
 			n.d.Alarms.Raise(AlarmCatalogueUnavailable, Critical, "catalogue unreachable")
@@ -626,7 +679,22 @@ func (n *Node) heartbeat(ctx context.Context) error {
 			sh.mu.Unlock()
 		}
 		n.mu.Unlock()
+		return nil
 	}
+	// Leases still valid by our clock when the beat started were unexpired in
+	// the catalogue then (its expiry is at least as late as ours, margin
+	// included) and so are extended now: no per-shard renewal is needed.
+	// One that had already run out locally is not revived here; the shard's
+	// own renewal path decides (and learns whether it was lost).
+	n.mu.Lock()
+	for _, sh := range n.shards {
+		sh.mu.Lock()
+		if sh.leased && sh.leaseValid(t0) {
+			sh.renewedLocked(t0)
+		}
+		sh.mu.Unlock()
+	}
+	n.mu.Unlock()
 	return nil
 }
 

@@ -55,7 +55,7 @@ func (c Config) withDefaults() Config {
 
 var simMeta = catalogue.Meta{ClusterID: [16]byte{7, 7}, ClusterName: "sim", SchemaVersion: 1, MinCompat: 1, Incarnation: 1}
 
-const nodeTTL = 30 * time.Second
+const nodeTTL = 10 * time.Second
 
 // nodeCat is one node's view of the shared catalogue. Mutating calls fail
 // with ErrUnavailable while the node is killed (a dead process talks to

@@ -85,7 +85,7 @@ type bucketRow struct {
 // New returns an initialised in-memory catalogue.
 func New(clk clock.Clock, meta catalogue.Meta, o catalogue.Options) *Catalogue {
 	if o.NodeTTL <= 0 {
-		o.NodeTTL = 30 * time.Second
+		o.NodeTTL = 10 * time.Second
 	}
 	return &Catalogue{clk: clk, nodeTTL: o.NodeTTL, state: &state{
 		meta:       meta,
@@ -722,7 +722,7 @@ func (c *Catalogue) Heartbeat(ctx context.Context, n catalogue.NodeBeat, disks [
 	if err := ctx.Err(); err != nil {
 		return catalogue.Meta{}, err
 	}
-	if len(n.Version) < 1 || len(n.Version) > 128 || n.OwnedVolumes < 0 {
+	if len(n.Version) < 1 || len(n.Version) > 128 || n.OwnedVolumes < 0 || n.LeaseTTL < 0 {
 		return catalogue.Meta{}, catalogue.ErrInvalidArgument
 	}
 	c.mu.Lock()
@@ -741,6 +741,14 @@ func (c *Catalogue) Heartbeat(ctx context.Context, n catalogue.NodeBeat, disks [
 		}
 	}
 	nr.beat, nr.beatSeen = n, now
+	if n.LeaseTTL > 0 {
+		until := now + n.LeaseTTL.Milliseconds()
+		for _, s := range c.shards {
+			if s.leaseNode == n.ID && s.leaseExpires > now && s.leaseExpires < until {
+				s.leaseExpires = until
+			}
+		}
+	}
 	for _, b := range disks {
 		d := c.disks[b.ID]
 		d.d.CapacityBytes, d.d.UsedBytes, d.d.OpenVolumes, d.seen = b.CapacityBytes, b.UsedBytes, b.OpenVolumes, now

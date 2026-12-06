@@ -57,7 +57,7 @@ func ParseVolumeID(s string) (VolumeID, error) {
 // Options configure an implementation. Zero values get defaults.
 type Options struct {
 	// NodeTTL: a node whose last heartbeat is older is not live, and its
-	// node ID may be taken over by a new instance. Default 30 s.
+	// node ID may be taken over by a new instance. Default 10 s.
 	NodeTTL time.Duration
 }
 
@@ -309,6 +309,13 @@ type NodeBeat struct {
 	// OwnedVolumes is the number of open volumes this node writes as shard
 	// owner. Input to owner allocation (node.OwnerPolicy); >= 0.
 	OwnedVolumes int
+	// LeaseTTL > 0 asks the catalogue to extend, in the same transaction as
+	// the beat, every shard lease this node holds that has not expired, to
+	// now + LeaseTTL (never shortening one). An expired lease is not revived,
+	// and nothing is extended when the beat is refused. 0 extends nothing.
+	// Per-shard RenewShard stays as the fallback and the way to learn of a
+	// lost lease (docs/handover.md §7).
+	LeaseTTL time.Duration
 }
 
 // DiskBeat is what a node reports about one of its disks.
@@ -356,6 +363,7 @@ type Cluster interface {
 	// Heartbeat upserts the node's liveness and its disks' stats and returns
 	// the current Meta, so the node sees an incarnation or compat change on
 	// every beat. ErrInvalidArgument if Version is not 1..128 bytes.
+	// With n.LeaseTTL > 0 the node's unexpired shard leases are extended too.
 	// ErrNodeNotFound (nodes never self-register),
 	// ErrNodeIDInUse if another instance beat within NodeTTL, ErrUnknownDisk
 	// for a disk that is not registered to this node.

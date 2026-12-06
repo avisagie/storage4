@@ -100,21 +100,22 @@ func (e *env) open(l catalogue.Lease, n uint64, disks ...catalogue.DiskID) catal
 // Run runs the contract suite.
 func Run(t *testing.T, f Factory) {
 	for name, fn := range map[string]func(*testing.T, Factory){
-		"Meta":             testMeta_,
-		"Buckets":          testBuckets,
-		"Leases":           testLeases,
-		"LeaseExpiry":      testLeaseExpiry,
-		"Volumes":          testVolumes,
-		"NodeUnsealed":     testNodeUnsealedVolumes,
-		"Seal":             testSeal,
-		"Fencing":          testFencing,
-		"Replicas":         testReplicas,
-		"Erasures":         testErasures,
-		"Cluster":          testCluster,
-		"Heartbeat":        testHeartbeat,
-		"Goodbye":          testGoodbye,
-		"ConcurrentLeases": testConcurrentLeases,
-		"ConcurrentOpen":   testConcurrentOpen,
+		"Meta":                  testMeta_,
+		"Buckets":               testBuckets,
+		"Leases":                testLeases,
+		"LeaseExpiry":           testLeaseExpiry,
+		"Volumes":               testVolumes,
+		"NodeUnsealed":          testNodeUnsealedVolumes,
+		"Seal":                  testSeal,
+		"Fencing":               testFencing,
+		"Replicas":              testReplicas,
+		"Erasures":              testErasures,
+		"Cluster":               testCluster,
+		"Heartbeat":             testHeartbeat,
+		"HeartbeatRenewsLeases": testHeartbeatRenewsLeases,
+		"Goodbye":               testGoodbye,
+		"ConcurrentLeases":      testConcurrentLeases,
+		"ConcurrentOpen":        testConcurrentOpen,
 	} {
 		t.Run(name, func(t *testing.T) { fn(t, f) })
 	}
@@ -649,6 +650,79 @@ func testHeartbeat(t *testing.T, f Factory) {
 	e.must(err)
 	_, err = beat(1, inst1)
 	e.is(err, catalogue.ErrNodeIDInUse) // the old instance is now the intruder
+}
+
+// A heartbeat with LeaseTTL extends the node's unexpired shard leases in one
+// step (docs/handover.md §7): never another node's, never an expired one,
+// never shortening, and nothing when the beat is refused.
+func testHeartbeatRenewsLeases(t *testing.T, f Factory) {
+	e := newEnv(t, f)
+	e.cluster(2)
+	e.bucket("b", 4)
+	inst1, inst2, other := [16]byte{1}, [16]byte{2}, [16]byte{9}
+	ttl := 10 * time.Second
+	beat := func(node catalogue.NodeID, inst [16]byte, lt time.Duration) error {
+		_, err := e.c.Heartbeat(e.ctx, catalogue.NodeBeat{ID: node, Instance: inst, Version: "1.0", Compat: 1, LeaseTTL: lt}, nil)
+		return err
+	}
+	grant := func(shard int, node catalogue.NodeID, d time.Duration) catalogue.Lease {
+		l, err := e.c.AcquireShard(e.ctx, "b", shard, node, d)
+		e.must(err)
+		return l
+	}
+	held := func(shard int) (catalogue.Owner, bool) {
+		o, ok, err := e.c.ShardOwner(e.ctx, "b", shard)
+		e.must(err)
+		return o, ok
+	}
+	l0, l1 := grant(0, 1, ttl), grant(1, 1, ttl)
+	grant(2, 2, ttl)
+	e.must(beat(1, inst1, 0)) // no LeaseTTL: nothing extended
+	e.clk.Advance(6 * time.Second)
+	e.must(beat(1, inst1, ttl)) // node 1 only
+	e.clk.Advance(6 * time.Second)
+	// Twelve seconds after the grant: node 1's leases live on, node 2's is gone.
+	for _, s := range []int{0, 1} {
+		o, ok := held(s)
+		if !ok || o.Node != 1 || !o.Expires.Equal(e.clk.Now().Add(4*time.Second)) {
+			t.Fatalf("shard %d after the beat: %+v %v", s, o, ok)
+		}
+	}
+	if _, ok := held(2); ok {
+		t.Fatal("another node's lease was extended")
+	}
+	// The extended lease is still the same grant: renewal works, generation unchanged.
+	e.must(e.c.RenewShard(e.ctx, l0))
+	e.must(e.c.RenewShard(e.ctx, l1))
+	_, err := e.c.AcquireShard(e.ctx, "b", 1, 2, ttl)
+	e.is(err, catalogue.ErrLeaseHeld)
+	// Never shortening: a lease granted for longer keeps its expiry.
+	grant(3, 1, time.Minute)
+	e.must(beat(1, inst1, ttl))
+	if o, ok := held(3); !ok || !o.Expires.Equal(e.clk.Now().Add(time.Minute)) {
+		t.Fatalf("a longer lease was shortened: %+v", o)
+	}
+	// An expired lease is not revived, even if nobody took it.
+	e.clk.Advance(time.Minute + time.Second)
+	e.must(beat(1, inst1, ttl))
+	for s := range 4 {
+		if _, ok := held(s); ok {
+			t.Fatalf("shard %d: an expired lease was revived", s)
+		}
+	}
+	_, err = e.c.AcquireShard(e.ctx, "b", 0, 2, ttl)
+	e.must(err)
+	// A refused beat (another instance of the node ID) extends nothing.
+	e.must(beat(2, inst2, ttl))
+	grant(1, 2, ttl)
+	e.clk.Advance(6 * time.Second)
+	e.is(beat(2, other, ttl), catalogue.ErrNodeIDInUse)
+	e.clk.Advance(5 * time.Second)
+	if _, ok := held(1); ok {
+		t.Fatal("a refused beat extended a lease")
+	}
+	// A negative LeaseTTL is invalid.
+	e.is(beat(1, inst1, -time.Second), catalogue.ErrInvalidArgument)
 }
 
 func testGoodbye(t *testing.T, f Factory) {
