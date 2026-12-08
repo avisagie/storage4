@@ -59,6 +59,9 @@ CREATE TABLE shards (
   PRIMARY KEY (bucket, shard)
 );
 
+-- Heartbeat extends every lease of a node in one statement (docs/handover.md §7).
+CREATE INDEX shards_by_lease_node ON shards (lease_node) WHERE lease_node IS NOT NULL;
+
 CREATE TABLE volumes (
   volume_id        text   NOT NULL PRIMARY KEY CHECK (length(volume_id) = 16 AND volume_id = lower(volume_id)),
   bucket           text   NOT NULL,

@@ -128,9 +128,8 @@ func (c *Catalogue) Heartbeat(ctx context.Context, n catalogue.NodeBeat, disks [
 			return err
 		}
 		if n.LeaseTTL > 0 {
-			// One statement for all of the node's unexpired leases. No index
-			// on lease_node yet: the shards table is small (buckets x S);
-			// add one with a migration when it is not.
+			// One statement for all of the node's unexpired leases
+			// (partial index shards_by_lease_node).
 			if _, err := c.exec(ctx, tx, `UPDATE shards SET lease_expires_ms = ?
 				WHERE lease_node = ? AND lease_expires_ms > ? AND lease_expires_ms < ?`,
 				now+n.LeaseTTL.Milliseconds(), int(n.ID), now, now+n.LeaseTTL.Milliseconds()); err != nil {
