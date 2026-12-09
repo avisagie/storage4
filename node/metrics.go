@@ -20,6 +20,7 @@ type counters struct {
 	gets, bytesIn, bytesOut                                     atomic.Uint64
 	volumesSealed, fsyncs, fsyncNanos                           atomic.Uint64
 	indexRebuilds, appendRetries, bucketDeletes, sweepTakeovers atomic.Uint64
+	gcBucketsTrashed, gcEntriesPurged, gcBytesFreed             atomic.Uint64
 	forwards, forwardErrors, misdirected                        atomic.Uint64
 	ownerRequests                                               atomic.Uint64 // object requests executed here, as the shard owner
 	uncertainWrites                                             atomic.Uint64 // PUTs whose latest version could not be read (stored without dedup)
@@ -43,6 +44,9 @@ func (c *counters) snapshot() map[string]uint64 {
 		"append_retries":     c.appendRetries.Load(),
 		"bucket_deletes":     c.bucketDeletes.Load(),
 		"sweep_takeovers":    c.sweepTakeovers.Load(),
+		"gc_buckets_trashed": c.gcBucketsTrashed.Load(),
+		"gc_entries_purged":  c.gcEntriesPurged.Load(),
+		"gc_bytes_freed":     c.gcBytesFreed.Load(),
 		"forwards":           c.forwards.Load(),
 		"forward_errors":     c.forwardErrors.Load(),
 		"misdirected":        c.misdirected.Load(),

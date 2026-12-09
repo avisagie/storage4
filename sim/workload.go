@@ -674,6 +674,14 @@ func (w *World) Run() error {
 	if err := w.checkSettled(); err != nil {
 		return fail(err)
 	}
+	// GC liveness: after the retention and a few passes everything of a
+	// deleted bucket is gone from the disks of live nodes (invariant 15).
+	for range 4 {
+		w.advance(simTrashRetention/4 + simGCEvery)
+	}
+	if err := w.checkGCSettled(); err != nil {
+		return fail(err)
+	}
 	return nil
 }
 

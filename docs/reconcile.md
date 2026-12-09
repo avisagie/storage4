@@ -1,6 +1,6 @@
 # Reconcile and GC (`node/`, `sim/`), milestone 7e
 
-Status: **design, review answered 2026-12-08** (section 8); implementation waits for a final go-ahead on the gated part (GC deletion, step 3 of section 7). Human gate: **GC deletion** (CLAUDE.md: "GC deletes only volumes of buckets recorded as deleted — never volumes merely unknown to the catalogue"). Sources: design-notes §6 ("Edge cases": bucket deleted while a disk is offline, returning disk, GC never deletes unknown volumes), §7; `docs/api.md` §2.6; `docs/handover.md` §3, §12 item 5 (background takeover sweep); `docs/sim.md` §7 invariant 8, §9; `docs/catalogue.md`. Scope of 7e: **(A) a background sweep that takes over the unsealed volumes of dead owners without waiting for a request, (B) pull-based GC of the files of deleted buckets in two steps (move to a per-disk trash at once, purge the trash after a retention), (C) a read-only reconcile report (unknown and stray files).** Out of scope: erasure and its list (8), repair and `lost` handling (8), tier migration, restore tooling, `admin`/`scan` (8), the HTTP transport (9).
+Status: **steps 0–3 implemented 2026-12-09** (FS directory rename, sim, takeover sweep, GC with the human's go-ahead on the gated part); step 4 (the read-only report) remains. Review answers in section 8. Human gate was **GC deletion** (CLAUDE.md: "GC deletes only volumes of buckets recorded as deleted").
 
 ## 1. Invariants touched
 
@@ -36,7 +36,7 @@ Pull-based, per local disk, per node (design-notes §6). Two steps, both idempot
 
 1. `ReadDir(root)` gives the entries. The identity file, `node-counter` and `.trash` are skipped by name. Every other entry is a candidate bucket directory. A name that is not a valid bucket name is *unknown*, never moved.
 2. One `ListBuckets` per pass gives the catalogue's view. A directory is **eligible** only if the catalogue has a bucket of that name in state `deleted`. Otherwise nothing is touched: a live bucket is left alone; a bucket the catalogue does not know is counted (`unknown_buckets`) and raises the Warning alarm `unknown-volumes` (count only), the node still runs.
-3. Before moving: close and forget anything this node has open there (hosted replicas of the bucket, index handles in the LRU). If the node still has an **owner-side open volume** of the bucket, the directory is skipped this pass (the lease loss abandons it shortly; the next pass takes it).
+3. Before moving: the node abandons what it still has open for the bucket (`forgetBucket`, `abandonBucket`: owner-side open volumes are closed without sealing, as on the node that handled the `DELETE`) and closes the hosted replicas of the bucket on the disk and its index handles in the LRU. This is needed because a node that has not heard of the delete keeps extending its lease through the heartbeat (which cannot tell it the bucket's leases were cleared) and would otherwise hold the volume open until the idle seal. (Implementation note 2026-12-09: the first draft skipped such a directory until the lease loss; abandoning is what the handler already does and makes the pass independent of timing. If an owner-side volume is still open after the abandon, the directory is skipped as a safeguard.)
 4. Move: `MkdirAll(".trash")`, then **one `Rename` of the bucket directory** to `.trash/{bucket}.{timestamp}`, then `SyncDir` on the root and on `.trash`. The timestamp is `Clock.Now()` of this pass in UTC, ISO 8601 basic form to the second, `20261209T081500Z` (no colons, so it is a valid file name everywhere and sorts in time order); the directory name is the record of *when it was trashed*, no file or directory modification time is used. The move is atomic: after a crash the bucket directory is either still in place (the next pass moves it) or in the trash. A target that already exists (the same bucket trashed twice within one second) fails the rename and is retried next pass.
 5. A `Rename` error leaves the directory for the next pass; one that stays unmovable for several passes raises `gc-stuck` (Warning).
 
@@ -45,7 +45,7 @@ Pull-based, per local disk, per node (design-notes §6). Two steps, both idempot
 - Still `deleted` and old enough: remove its files (`.nidx`, `.idx`, `.vol`), then the entry directory, then `SyncDir`. Removal is idempotent; an error leaves the rest for the next pass.
 - The bucket is no longer `deleted` (an operator restored it in the catalogue) or is unknown: the entry is **left alone** and counted, alarm `trash-restored` (Warning, count only). The operator moves the files back or removes the entry by hand; the node never decides to destroy data the catalogue no longer calls deleted.
 - A name that does not parse as `{bucket}.{timestamp}`: left alone, counted as unknown.
-- `TrashRetention` 0 purges at the next pass (tests, emergencies). "Purge now" under disk pressure is an `admin` action in milestone 8.
+- A negative `TrashRetention` purges at the next pass (tests, emergencies; zero means the 24 h default). "Purge now" under disk pressure is an `admin` action in milestone 8.
 
 **What stays the same for both steps.**
 
@@ -69,7 +69,7 @@ Metrics: gauges `unknown_volumes`, `unknown_buckets`, `stray_replicas`, `trash_e
 
 ## 4. Config
 
-`GCEvery` (10 min), `TrashRetention` (24 h; 0 = purge at the next pass), `SweepEvery` (`NodeTTL`), `SweepMaxShards` (4). Zero values get the defaults except where stated; negative is `ErrConfig`; a separate `GCDisabled bool` switches both GC steps off (tests, emergencies), and `SweepDisabled` the sweep.
+`GCEvery` (10 min), `TrashRetention` (24 h; negative = purge at the next pass, since zero means the default), `SweepEvery` (`NodeTTL`), `SweepMaxShards` (4). Zero values get the defaults except where stated; negative is `ErrConfig`; a separate `GCDisabled bool` switches both GC steps off (tests, emergencies), and `SweepDisabled` the sweep.
 
 ## 5. What this does not change
 
@@ -98,7 +98,7 @@ Node-level tests: eligibility table (live, deleted, unknown, invalid directory n
 0. **FS extension** (`disk/`, not gated, L1): `Rename` accepts directories in `OS`, `Mem` (the descendants are re-keyed, in the live and in the durable namespace) and `Faulty`; durable after `SyncDir` of both parents, like any rename. Tests in the crash model: crash at every point around a directory rename gives the old or the new name with all contents, never a mix; renaming onto an existing non-empty directory fails; `OS` and `Mem` agree.
 1. Sim first: bucket deletion event and oracle, `410` checks, invariant 8 extension, negative test, invariant 15 (it fails until step 3).
 2. Takeover sweep (A) and removal of the SETTLE read trigger.
-3. GC (B), move and purge, with its node tests. **Gated; starts only after the human's go-ahead on this note.**
+3. GC (B), move and purge, with its node tests. **Gated; the human gave the go-ahead on 2026-12-09. Done 2026-12-09.** One tick removes at most 200 files (`gcBudget`), so a big purge never delays the heartbeat and lease renewals that share the tick; the rest follows on the next tick.
 4. Reconcile report (C).
 
 Each step: tests in the same change, `make check`, 4000-seed sweep (plain and racy), `mvp-plan.md`, commit. Step 3 is the gated change and waits for your approval of this note.

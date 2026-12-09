@@ -52,6 +52,14 @@ type Config struct {
 	SweepEvery     time.Duration
 	SweepMaxShards int
 	SweepDisabled  bool
+	// GCEvery is the period of the GC pass over the local disks (default
+	// 10 min); TrashRetention is how long the files of a deleted bucket stay
+	// in the disk's .trash before they are purged (default 24 h; negative:
+	// purge at the next pass); GCDisabled switches both GC steps off
+	// (docs/reconcile.md §3 B).
+	GCEvery        time.Duration
+	TrashRetention time.Duration
+	GCDisabled     bool
 	// VolumeMaxSize seals an open volume at this size (default 1 GiB, at
 	// most volume.MaxVolumeSize).
 	VolumeMaxSize int64
@@ -111,6 +119,15 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.SweepEvery == 0 {
 		c.SweepEvery = c.LeaseTTL
+	}
+	if c.GCEvery == 0 {
+		c.GCEvery = 10 * time.Minute
+	}
+	if c.GCEvery < 0 {
+		return c, fmt.Errorf("%w: negative GCEvery", ErrConfig)
+	}
+	if c.TrashRetention == 0 {
+		c.TrashRetention = 24 * time.Hour
 	}
 	if c.SweepMaxShards == 0 {
 		c.SweepMaxShards = 4

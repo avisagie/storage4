@@ -2,6 +2,7 @@ package nameindex
 
 import (
 	"container/list"
+	"strings"
 	"sync"
 	"time"
 
@@ -107,6 +108,17 @@ func (p *pool) invalidate(path string) {
 	defer p.mu.Unlock()
 	if h, ok := p.m[path]; ok {
 		p.remove(h)
+	}
+}
+
+// invalidatePrefix drops every cached file whose path starts with prefix.
+func (p *pool) invalidatePrefix(prefix string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for path, h := range p.m {
+		if strings.HasPrefix(path, prefix) {
+			p.remove(h)
+		}
 	}
 }
 

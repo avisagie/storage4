@@ -86,6 +86,29 @@ func (h *hostRegistry) take(k hostKey) *hosted {
 	return r
 }
 
+// closeBucket closes every hosted replica of bucket on disk d (its files are
+// being moved to the trash) and reports how many.
+func (h *hostRegistry) closeBucket(d *localDisk, bucket string) int {
+	h.mu.Lock()
+	var take []*hosted
+	for k, r := range h.m {
+		if r.d == d && r.w.Header().Bucket == bucket {
+			take = append(take, r)
+			delete(h.m, k)
+		}
+	}
+	h.mu.Unlock()
+	for _, r := range take {
+		r.mu.Lock()
+		r.w.Close()
+		r.mu.Unlock()
+		r.d.mu.Lock()
+		r.d.open--
+		r.d.mu.Unlock()
+	}
+	return len(take)
+}
+
 // keys lists the open entries (DebugState).
 func (h *hostRegistry) keys() []hostKey {
 	h.mu.Lock()

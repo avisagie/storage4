@@ -115,6 +115,8 @@ type Node struct {
 	// a row would never expire: tick keeps releasing it until the catalogue
 	// says it is gone (docs/handover.md §7).
 	lastSweep  time.Time // tick only
+	gc         gcState   // tick only, except gcStat
+	gcStat     gcGauges
 	relMu      sync.Mutex
 	unreleased map[shardKey]catalogue.Lease
 
@@ -570,13 +572,17 @@ func (m nodeMetrics) Snapshot() Snapshot {
 	return Snapshot{
 		Counters: n.cnt.snapshot(),
 		Gauges: map[string]int64{
-			"open_volumes":  int64(len(n.openVolumes())),
-			"buffer_bytes":  n.budget.inUse(),
-			"buffer_budget": n.cfg.MemoryBudget,
-			"index_handles": int64(handles),
-			"leases_held":   int64(leases),
-			"pending_seals": int64(pending),
-			"disks_usable":  int64(len(n.placement())),
+			"open_volumes":    int64(len(n.openVolumes())),
+			"buffer_bytes":    n.budget.inUse(),
+			"buffer_budget":   n.cfg.MemoryBudget,
+			"index_handles":   int64(handles),
+			"leases_held":     int64(leases),
+			"pending_seals":   int64(pending),
+			"disks_usable":    int64(len(n.placement())),
+			"unknown_buckets": n.gcStat.unknownBuckets.Load(),
+			"trash_entries":   n.gcStat.trashEntries.Load(),
+			"trash_bytes":     n.gcStat.trashBytes.Load(),
+			"trash_restored":  n.gcStat.restored.Load(),
 		},
 	}
 }
@@ -643,6 +649,7 @@ func (n *Node) tick(ctx context.Context) {
 		d.store.CloseIdle()
 	}
 	_ = n.refreshDiskStates(ctx)
+	n.gcPass(ctx)
 }
 
 func (n *Node) heartbeat(ctx context.Context) error {

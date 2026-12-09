@@ -18,6 +18,9 @@ const (
 	AlarmSealPending          AlarmID = "seal-pending"
 	AlarmMemoryBudget         AlarmID = "memory-budget-exhausted"
 	AlarmDegradedPlacement    AlarmID = "degraded-placement"
+	AlarmUnknownVolumes       AlarmID = "unknown-volumes" // directories or volumes the catalogue does not know (count only)
+	AlarmTrashRestored        AlarmID = "trash-restored"  // a trash entry whose bucket is no longer deleted
+	AlarmGCStuck              AlarmID = "gc-stuck"        // a deleted bucket's files that cannot be moved or purged
 )
 
 // Severity of an alarm.

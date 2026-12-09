@@ -51,6 +51,10 @@ func (s *Store) CloseIdle() { s.pool.closeIdle() }
 // Close closes all cached handles; handles in use close when released.
 func (s *Store) Close() { s.pool.closeAll() }
 
+// Forget closes the cached handles of every file of bucket (its directory is
+// being moved away). Handles in use close when released.
+func (s *Store) Forget(bucket string) { s.pool.invalidatePrefix(bucket + "/") }
+
 // OpenHandles reports how many files are cached (for metrics and tests).
 func (s *Store) OpenHandles() int { return s.pool.open() }
 

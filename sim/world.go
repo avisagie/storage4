@@ -57,6 +57,17 @@ var simMeta = catalogue.Meta{ClusterID: [16]byte{7, 7}, ClusterName: "sim", Sche
 
 const nodeTTL = 10 * time.Second
 
+// GC settings of the simulated nodes: short, so that trashing and purging
+// both happen within a run (docs/reconcile.md §6).
+const (
+	simGCEvery        = time.Minute
+	simTrashRetention = 3 * time.Minute
+)
+
+// ghostDir is a directory no bucket of the catalogue has: planted on one
+// disk of every node, GC must never touch it (invariant 8).
+const ghostDir = "ghost"
+
 // nodeCat is one node's view of the shared catalogue. Mutating calls fail
 // with ErrUnavailable while the node is killed (a dead process talks to
 // nobody) or while the world has a catalogue outage.
@@ -311,6 +322,14 @@ func New(cfg Config) (*World, error) {
 			if err := disk.WriteIdentity(m, ident); err != nil {
 				return nil, err
 			}
+			if d == 0 {
+				if err := m.MkdirAll(ghostDir); err != nil {
+					return nil, err
+				}
+				if err := disk.WriteFileAtomic(m, ghostDir+"/0000000000000001.vol", []byte("not a volume of any bucket")); err != nil {
+					return nil, err
+				}
+			}
 			rg := rand.New(rand.NewPCG(cfg.Seed, uint64(i*100+d+1)))
 			sn.mems = append(sn.mems, m)
 			sn.flts = append(sn.flts, disk.NewFaulty(m, func() { m.Crash(rg, disk.CrashAny) }, nil))
@@ -332,7 +351,8 @@ func New(cfg Config) (*World, error) {
 
 func (w *World) nodeConfig(sn *simNode) node.Config {
 	return node.Config{NodeName: sn.name, DefaultShards: 2, LeaseTTL: nodeTTL,
-		VolumeMaxSize: 48 << 10, AllowSmallVolumes: true, VolumeIdle: 3 * time.Minute}
+		VolumeMaxSize: 48 << 10, AllowSmallVolumes: true, VolumeIdle: 3 * time.Minute,
+		GCEvery: simGCEvery, TrashRetention: simTrashRetention}
 }
 
 func (w *World) startNode(sn *simNode) error {

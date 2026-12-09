@@ -210,3 +210,12 @@ The owner is the only writer, and replicas never need to agree on anything to be
 ## Background takeover sweep (7e)
 
 Every `SweepEvery` (default `LeaseTTL`) tick looks up the dead nodes (nodes of `Disks()` not in `LiveNodes()`), their unsealed volumes (`ListNodeUnsealedVolumes`) and takes over at most `SweepMaxShards` (default 4) of the shards per sweep, preferring those where this node ranks highest by rendezvous hash. A takeover is the one a request does (`takeOverOrphansLocked`: lease, fence, phase B from tick), so a shard nobody asks for no longer keeps a dead owner's volume unsealed. Losing the lease race is normal. A leaving node, a deleted bucket and `SweepDisabled` skip it. Metric `sweep_takeovers`. See `docs/reconcile.md` §3 A.
+
+## GC of deleted buckets (7e)
+
+Every `GCEvery` (default 10 min, once at the first tick) the maintenance loop reads `ListBuckets` and, for each local disk that is `active` or `readonly`, does two things (`docs/reconcile.md` §3 B):
+
+1. A root directory named like a bucket the catalogue records as `deleted` is renamed whole to `.trash/{bucket}.{timestamp}` (ISO 8601 basic UTC, `20261209T081500Z`, from the injected clock; the name is the record of when it was trashed). The node first abandons what it still has open for the bucket. Unknown or invalid directory names are counted (`unknown_buckets`, alarm `unknown-volumes`) and never touched.
+2. A trash entry older than `TrashRetention` (default 24 h) is removed, but only if the catalogue still says `deleted`; an entry whose bucket is live or unknown stays (`trash_restored`, alarm `trash-restored`), as does a name that does not parse. At most 200 files go per tick; a failing move or purge raises `gc-stuck` after three passes.
+
+Config `GCEvery`, `TrashRetention` (negative: purge at the next pass), `GCDisabled`. Metrics: counters `gc_buckets_trashed`, `gc_entries_purged`, `gc_bytes_freed`; gauges `unknown_buckets`, `trash_entries`, `trash_bytes`, `trash_restored`.

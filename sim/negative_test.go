@@ -330,3 +330,45 @@ func TestNegativeDeletedBucketServes(t *testing.T) {
 		t.Fatalf("new volume after delete not caught: %v", err)
 	}
 }
+
+// Invariant 8 (GC side) and 15: a trash entry of a live bucket, a touched
+// unknown directory, and the leftovers of a deleted bucket must all be seen.
+func TestNegativeGCChecks(t *testing.T) {
+	w := newWorld(t)
+	if err := w.put("bk0", "dir/f0", []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.checkGC(); err != nil {
+		t.Fatal(err)
+	}
+	m := w.nodes[0].mems[1]
+	// GC moved a live bucket.
+	if err := m.MkdirAll(".trash/bk0.20260101T000000Z"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.checkGC(); err == nil || !strings.Contains(err.Error(), "invariant 8") {
+		t.Fatalf("live bucket in the trash not caught: %v", err)
+	}
+	if err := m.Remove(".trash/bk0.20260101T000000Z"); err != nil {
+		t.Fatal(err)
+	}
+	// The unknown directory was changed.
+	d := w.nodes[0].mems[0]
+	if err := disk.WriteFileAtomic(d, ghostDir+"/0000000000000001.vol", []byte("changed")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.checkGC(); err == nil || !strings.Contains(err.Error(), "invariant 8") {
+		t.Fatalf("touched unknown directory not caught: %v", err)
+	}
+	if err := disk.WriteFileAtomic(d, ghostDir+"/0000000000000001.vol", []byte("not a volume of any bucket")); err != nil {
+		t.Fatal(err)
+	}
+	// Liveness: a deleted bucket whose files are still in place.
+	if r := w.call(w.entry(), http.MethodDelete, "bk0", "", nil); r.code != http.StatusAccepted {
+		t.Fatal(r.code)
+	}
+	w.deleted["bk0"] = deletion{at: w.clk.Now(), volumes: map[int]int{}}
+	if err := w.checkGCSettled(); err == nil || !strings.Contains(err.Error(), "invariant 15") {
+		t.Fatalf("leftover files of a deleted bucket not caught: %v", err)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 
 	"storage4/catalogue"
 	"storage4/disk"
@@ -29,6 +30,9 @@ func (w *World) CheckAll() error {
 		return err
 	}
 	if err := w.checkDeleted(); err != nil {
+		return err
+	}
+	if err := w.checkGC(); err != nil {
 		return err
 	}
 	if w.full || w.stepNo%sweepEvery == 0 {
@@ -511,6 +515,62 @@ func (w *World) checkDeleted() error {
 			}
 			if len(vols) != want {
 				return fmt.Errorf("invariant 8: deleted bucket %s shard %d has %d volumes, %d at the delete (a volume was opened after it)", b, s, len(vols), want)
+			}
+		}
+	}
+	return nil
+}
+
+// checkGC: invariant 8, GC side (docs/reconcile.md §6). Nothing but the
+// files of a bucket the catalogue records as deleted ever lands in a disk's
+// trash, and a directory the catalogue does not know stays exactly as it
+// was. (The existing volume checks see a live bucket's files vanish.)
+func (w *World) checkGC() error {
+	ctx := context.Background()
+	for id, m := range w.diskMem {
+		ents, err := m.ReadDir(".trash")
+		if err == nil {
+			for _, e := range ents {
+				i := strings.LastIndexByte(e, '.')
+				if i <= 0 {
+					return fmt.Errorf("invariant 8: unparsable trash entry %q on a disk", e)
+				}
+				b, err := w.cat.GetBucket(ctx, e[:i])
+				if err != nil || b.State != catalogue.BucketDeleted {
+					return fmt.Errorf("invariant 8: GC moved the files of bucket %q, which the catalogue does not record as deleted, to the trash of disk %x", e[:i], id[:2])
+				}
+			}
+		}
+		if _, err := m.Stat(ghostDir); err == nil {
+			data, err := readFile(m, ghostDir+"/0000000000000001.vol")
+			if err != nil || string(data) != "not a volume of any bucket" {
+				return fmt.Errorf("invariant 8: the unknown directory %q was touched (err %v)", ghostDir, err)
+			}
+		}
+	}
+	return nil
+}
+
+// checkGCSettled: invariant 15, GC liveness. After the faults stopped and a
+// retention plus a few passes went by, no directory of a deleted bucket and
+// no trash entry of one is left on any disk of a live node.
+func (w *World) checkGCSettled() error {
+	ctx := context.Background()
+	for _, sn := range w.nodes {
+		if sn.n == nil {
+			continue // a node that is down cannot run its GC
+		}
+		for d, m := range sn.mems {
+			for b := range w.deleted {
+				if bk, err := w.cat.GetBucket(ctx, b); err != nil || bk.State != catalogue.BucketDeleted {
+					continue
+				}
+				if _, err := m.Stat(b); err == nil {
+					return fmt.Errorf("invariant 15: the files of deleted bucket %s are still on %s disk %d after the settle", b, sn.name, d)
+				}
+			}
+			if ents, err := m.ReadDir(".trash"); err == nil && len(ents) > 0 {
+				return fmt.Errorf("invariant 15: trash entries %v are still on %s disk %d after the retention", ents, sn.name, d)
 			}
 		}
 	}

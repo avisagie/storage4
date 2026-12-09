@@ -174,22 +174,39 @@ func TestLeasedShardRefreshesVolumeList(t *testing.T) {
 	if seen() {
 		t.Fatal("seen before any refresh")
 	}
-	start := c.clk.Now()
-	eventually(t, "the holder to refresh its volume list", func() bool {
+	// One maintenance period at a time, each after every node's loop is
+	// waiting on the clock: spinning the clock faster than the loops run
+	// lets leases expire meanwhile and the test then waits for nothing.
+	for range 12 {
 		if seen() {
-			return true
+			break
 		}
-		if c.clk.Now().Sub(start) < 2*n.cfg.LeaseTTL {
-			c.clk.Advance(time.Second)
-		}
-		return false
-	})
+		c.tickAll(n.cfg.LeaseTTL / 3)
+		eventually(t, "the tick to finish", func() bool { return c.clk.Waiters() >= len(c.nodes) })
+	}
+	if !seen() {
+		t.Fatal("the holder did not refresh its volume list within 12 maintenance periods")
+	}
 	sh.mu.Lock()
 	leased := sh.leased
 	sh.mu.Unlock()
 	if !leased {
 		t.Fatal("lease dropped: the test needs a held lease")
 	}
+}
+
+// tickAll lets every node's maintenance loop run one period: it waits until
+// all of them wait on the clock, then advances it by one period.
+func (c *cluster) tickAll(period time.Duration) {
+	c.t.Helper()
+	live := 0
+	for _, n := range c.nodes {
+		if n != nil {
+			live++
+		}
+	}
+	eventually(c.t, "the maintenance loops to wait", func() bool { return c.clk.Waiters() >= live })
+	c.clk.Advance(period)
 }
 
 // nameIn returns a name (prefix + number) that falls in shard s of b.
