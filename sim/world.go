@@ -247,6 +247,7 @@ type World struct {
 	diskMem map[catalogue.DiskID]*disk.Mem
 
 	buckets []string
+	deleted map[string]deletion   // buckets deleted so far (docs/reconcile.md §6)
 	model   map[string]*nameModel // "bucket/name"
 	counter int
 	bodies  map[sha][]byte
@@ -286,6 +287,7 @@ func New(cfg Config) (*World, error) {
 		clk:           clock.NewFake(time.Date(2026, 11, 19, 8, 0, 0, 0, time.UTC)),
 		diskMem:       map[catalogue.DiskID]*disk.Mem{},
 		model:         map[string]*nameModel{},
+		deleted:       map[string]deletion{},
 		bodies:        map[sha][]byte{},
 		sealedHash:    map[string][32]byte{},
 		sealedChecked: map[catalogue.VolumeID]int{},

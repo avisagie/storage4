@@ -29,6 +29,9 @@ func (w *World) CheckAll() error {
 	if err := w.checkFenced(); err != nil {
 		return err
 	}
+	if err := w.checkDeleted(); err != nil {
+		return err
+	}
 	if w.full || w.stepNo%sweepEvery == 0 {
 		return w.sweep()
 	}
@@ -64,6 +67,10 @@ func (w *World) checkLeases() error {
 			switch {
 			case ok && o.Node != sn.id:
 				return fmt.Errorf("invariant 4: %s has volume %016x open on shard %s but node %v holds the lease", sn.name, v.ID, sk, o.Node)
+			case !ok && w.inDeleteWindow(v.Bucket):
+				// Deleted a moment ago: the catalogue cleared the lease at once,
+				// the owner's local lease and bucket cache run out within one
+				// lease TTL (docs/reconcile.md §6). Not a violation yet.
 			case !ok:
 				// Nobody holds the lease (expired during an outage). The
 				// volume may stay open, but must not grow: no append without
@@ -119,7 +126,7 @@ func (w *World) checkVolumes() error {
 	}
 	for _, b := range w.buckets {
 		bk, err := w.cat.GetBucket(ctx, b)
-		if err != nil {
+		if err != nil || bk.State == catalogue.BucketDeleted {
 			continue // not created yet
 		}
 		for s := range bk.Shards {
@@ -264,7 +271,7 @@ func (w *World) checkRestarted(sn *simNode, hadOpen map[uint64]bool) error {
 	}
 	for _, b := range w.buckets {
 		bk, err := w.cat.GetBucket(ctx, b)
-		if err != nil {
+		if err != nil || bk.State == catalogue.BucketDeleted {
 			continue
 		}
 		for s := range bk.Shards {
@@ -308,7 +315,7 @@ func (w *World) checkSettled() error {
 	}
 	for _, b := range w.buckets {
 		bk, err := w.cat.GetBucket(ctx, b)
-		if err != nil {
+		if err != nil || bk.State == catalogue.BucketDeleted {
 			continue
 		}
 		for s := range bk.Shards {
@@ -351,7 +358,7 @@ func (w *World) checkPlacement() error {
 	ctx := context.Background()
 	for _, b := range w.buckets {
 		bk, err := w.cat.GetBucket(ctx, b)
-		if err != nil {
+		if err != nil || bk.State == catalogue.BucketDeleted {
 			continue
 		}
 		for s := range bk.Shards {
@@ -462,7 +469,7 @@ func (w *World) checkFenced() error {
 	}
 	for _, b := range w.buckets {
 		bk, err := w.cat.GetBucket(ctx, b)
-		if err != nil {
+		if err != nil || bk.State == catalogue.BucketDeleted {
 			continue
 		}
 		for s := range bk.Shards {
@@ -501,6 +508,24 @@ func unfenced(bucket string, shard int, vols []catalogue.Volume, ownerOpen map[u
 	}
 	if len(writable) > 1 {
 		return fmt.Errorf("invariant 14: %s/%d has writable volumes of %d nodes %v (not fenced before the new owner wrote)", bucket, shard, len(writable), writable)
+	}
+	return nil
+}
+
+// checkDeleted: invariant 8 (docs/reconcile.md §6). A deleted bucket gets no
+// new volume: the catalogue cleared its leases, so no node can open one.
+func (w *World) checkDeleted() error {
+	ctx := context.Background()
+	for b, d := range w.deleted {
+		for s, want := range d.volumes {
+			vols, err := w.cat.ListShardVolumes(ctx, b, s)
+			if err != nil {
+				return err
+			}
+			if len(vols) != want {
+				return fmt.Errorf("invariant 8: deleted bucket %s shard %d has %d volumes, %d at the delete (a volume was opened after it)", b, s, len(vols), want)
+			}
+		}
 	}
 	return nil
 }

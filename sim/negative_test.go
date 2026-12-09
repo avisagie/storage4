@@ -294,3 +294,39 @@ func TestFenceCheckFires(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Invariant 8: after the delete window a deleted bucket must not answer 2xx
+// or 404, and must not get a new volume.
+func TestNegativeDeletedBucketServes(t *testing.T) {
+	w := newWorld(t)
+	if err := w.put("bk0", "dir/f0", []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	sn := w.entry()
+	if r := w.call(sn, http.MethodDelete, "bk0", "", nil); r.code != http.StatusAccepted {
+		t.Fatal(r.code)
+	}
+	w.deleted["bk0"] = deletion{at: w.clk.Now(), volumes: map[int]int{}}
+	for _, code := range []int{http.StatusCreated, http.StatusOK, http.StatusNotFound} {
+		if err := w.checkDeletedAnswer(http.MethodPut, "bk0", code); err != nil {
+			t.Fatalf("code %d inside the window: %v", code, err)
+		}
+	}
+	w.advance(nodeTTL)
+	for _, code := range []int{http.StatusCreated, http.StatusOK, http.StatusNotFound} {
+		if err := w.checkDeletedAnswer(http.MethodGet, "bk0", code); err == nil || !strings.Contains(err.Error(), "invariant 8") {
+			t.Fatalf("code %d after the window: %v", code, err)
+		}
+	}
+	for _, code := range []int{http.StatusGone, http.StatusServiceUnavailable} {
+		if err := w.checkDeletedAnswer(http.MethodGet, "bk0", code); err != nil {
+			t.Fatalf("code %d: %v", code, err)
+		}
+	}
+	// The recorded volume count (zero per shard) is lower than the real one:
+	// as if a volume was opened after the delete.
+	w.deleted["bk0"] = deletion{at: w.clk.Now(), volumes: map[int]int{0: 0, 1: 0}}
+	if err := w.checkDeleted(); err == nil || !strings.Contains(err.Error(), "invariant 8") {
+		t.Fatalf("new volume after delete not caught: %v", err)
+	}
+}

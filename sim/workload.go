@@ -80,6 +80,9 @@ func (w *World) putVia(sn *simNode, bucket, name string, body []byte) error {
 	if rerr != nil {
 		return rerr
 	}
+	if _, ok := w.deleted[bucket]; ok {
+		return w.checkDeletedAnswer(http.MethodPut, bucket, r.code)
+	}
 	return w.applyPut(m, h, identicalToLatest, r.code)
 }
 
@@ -118,6 +121,9 @@ func (w *World) getVia(sn *simNode, bucket, name string) error {
 	if rerr != nil {
 		return rerr
 	}
+	if _, ok := w.deleted[bucket]; ok {
+		return w.checkDeletedAnswer(http.MethodGet, bucket, r.code)
+	}
 	return w.applyGet(bucket, name, m, r)
 }
 
@@ -150,6 +156,9 @@ func (w *World) applyGet(bucket, name string, m *nameModel, r response) error {
 // sweep reads every acknowledged name back.
 func (w *World) sweep() error {
 	for _, b := range w.buckets {
+		if _, gone := w.deleted[b]; gone {
+			continue
+		}
 		for i := range w.cfg.Names {
 			name := fmt.Sprintf("dir/f%d", i)
 			if m := w.model[w.key(b, name)]; m != nil && m.latest != nil {
@@ -466,6 +475,10 @@ func (w *World) killAfterServe() error {
 // so invariants 10 and 11 are not checked for them; everything else is.
 func (w *World) raceStep() error {
 	b, name := w.pickName()
+	if _, gone := w.deleted[b]; gone {
+		w.note("RACE skipped: %s is deleted", b)
+		return nil
+	}
 	m := w.nm(b, name)
 	type racer struct {
 		sn   *simNode
@@ -559,6 +572,13 @@ func (w *World) Step() error {
 		return w.CheckAll()
 	}
 	var err error
+	// Bucket deletion is decided on its own generator, so it does not move
+	// the main stream of the other events.
+	if w.stepNo > 10 && w.subRng(0xde1).IntN(90) == 0 {
+		if err := w.deleteBucket(); err != nil {
+			return err
+		}
+	}
 	switch p := w.rng.IntN(100); {
 	case p < 40:
 		b, name := w.pickName()
@@ -673,4 +693,71 @@ func (w *World) Close() {
 			sn.n = nil
 		}
 	}
+}
+
+// ---- bucket deletion ----
+
+// deletion remembers when a bucket was deleted and how many volumes each of
+// its shards had then.
+type deletion struct {
+	at      time.Time
+	volumes map[int]int
+}
+
+// deleteBucket deletes one live bucket through a random node, keeping at
+// least two buckets alive so the workload stays meaningful.
+func (w *World) deleteBucket() error {
+	var live []string
+	for _, b := range w.buckets {
+		if _, gone := w.deleted[b]; !gone {
+			live = append(live, b)
+		}
+	}
+	if len(live) <= 2 {
+		return nil
+	}
+	b := live[w.subRng(0xde2).IntN(len(live))]
+	sn := w.entry()
+	r := w.call(sn, http.MethodDelete, b, "", nil)
+	w.note("DELETE bucket %s node=%s -> %d", b, sn.name, r.code)
+	if r.code != http.StatusAccepted {
+		return nil // not recorded as deleted: the catalogue was not reached
+	}
+	ctx := context.Background()
+	d := deletion{at: w.clk.Now(), volumes: map[int]int{}}
+	if bk, err := w.cat.GetBucket(ctx, b); err == nil {
+		for s := range bk.Shards {
+			vols, err := w.cat.ListShardVolumes(ctx, b, s)
+			if err != nil {
+				return err
+			}
+			d.volumes[s] = len(vols)
+		}
+	}
+	w.deleted[b] = d
+	return nil
+}
+
+// checkDeletedAnswer is the oracle for requests on a deleted bucket. Other
+// nodes may cache the bucket's state for bucketCacheTTL and the previous
+// owner's lease is valid locally a little longer, so any answer is accepted
+// within one lease TTL of the delete. After that only 410 (or a transient
+// 5xx) is allowed: a 2xx or 404 means the node still serves the bucket
+// (invariant 8).
+func (w *World) checkDeletedAnswer(method, bucket string, code int) error {
+	d := w.deleted[bucket]
+	if w.inDeleteWindow(bucket) {
+		return nil
+	}
+	if code == http.StatusGone || code >= 500 {
+		return nil
+	}
+	return fmt.Errorf("invariant 8: %s on deleted bucket %s answered %d, %v after the delete", method, bucket, code, w.clk.Now().Sub(d.at))
+}
+
+// inDeleteWindow reports whether bucket was deleted less than one lease TTL
+// ago.
+func (w *World) inDeleteWindow(bucket string) bool {
+	d, ok := w.deleted[bucket]
+	return ok && w.clk.Now().Sub(d.at) < nodeTTL
 }
