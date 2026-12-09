@@ -531,7 +531,7 @@ func (sh *shard) openNewLocked(ctx context.Context) (*openVolume, error) {
 		_ = sh.refreshLocked(ctx)
 		return nil, createErr
 	}
-	ov := newOpenVolume(vol, reps, &n.cnt, n.d.Clock.Now)
+	ov := newOpenVolume(vol, reps, &n.cnt, n.d.Clock.Now, n.cfg.SerialReplicaCalls)
 	ov.sh = sh
 	for _, r := range reps {
 		r.slot(+1)

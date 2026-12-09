@@ -392,7 +392,18 @@ func (n *Node) retryReleases(ctx context.Context) {
 		todo[k] = l
 	}
 	n.relMu.Unlock()
-	for k, l := range todo {
+	keys := make([]shardKey, 0, len(todo))
+	for k := range todo {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].bucket != keys[j].bucket {
+			return keys[i].bucket < keys[j].bucket
+		}
+		return keys[i].shard < keys[j].shard
+	})
+	for _, k := range keys {
+		l := todo[k]
 		if err := n.d.Catalogue.ReleaseShard(ctx, l); err == nil || errors.Is(err, catalogue.ErrBucketDeleted) {
 			n.clearUnreleased(k, l)
 		}
@@ -443,15 +454,10 @@ func (n *Node) bucket(ctx context.Context, name string, create bool) (catalogue.
 // without sealing (the catalogue cleared the leases; pull-based GC removes
 // the files).
 func (n *Node) abandonBucket(name string) {
-	n.mu.Lock()
-	var shards []*shard
-	for k, sh := range n.shards {
-		if k.bucket == name {
-			shards = append(shards, sh)
+	for _, sh := range n.shardList() {
+		if sh.bucket != name {
+			continue
 		}
-	}
-	n.mu.Unlock()
-	for _, sh := range shards {
 		sh.mu.Lock()
 		sh.abandonLocked()
 		sh.pending = nil // the bucket is deleted: GC removes the files
@@ -594,6 +600,25 @@ func (m nodeMetrics) Snapshot() Snapshot {
 
 // maintain is the node's only background goroutine: lease renewal, idle
 // seals, idle lease release, handle cleanup and heartbeats, every TTL/3.
+// shardList returns the node's shards in a fixed order (bucket, index): map
+// order would make the order of lease renewals, seals and takeovers differ
+// from run to run, and with it every trace of the simulator.
+func (n *Node) shardList() []*shard {
+	n.mu.Lock()
+	out := make([]*shard, 0, len(n.shards))
+	for _, sh := range n.shards {
+		out = append(out, sh)
+	}
+	n.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].bucket != out[j].bucket {
+			return out[i].bucket < out[j].bucket
+		}
+		return out[i].idx < out[j].idx
+	})
+	return out
+}
+
 func (n *Node) maintain() {
 	defer n.wg.Done()
 	for {
@@ -619,12 +644,7 @@ func (n *Node) tick(ctx context.Context) {
 		n.finishTakeovers(ctx)
 	}
 	now := n.d.Clock.Now()
-	n.mu.Lock()
-	shards := make([]*shard, 0, len(n.shards))
-	for _, sh := range n.shards {
-		shards = append(shards, sh)
-	}
-	n.mu.Unlock()
+	shards := n.shardList()
 	for _, sh := range shards {
 		sh.mu.Lock()
 		sh.retryPendingLocked(ctx)
@@ -777,12 +797,7 @@ func (n *Node) Stop(ctx context.Context) error {
 	// of uncertain until it fences again. Best effort: what fails stays for
 	// the next holder.
 	n.finishTakeovers(ctx)
-	n.mu.Lock()
-	shards := make([]*shard, 0, len(n.shards))
-	for _, sh := range n.shards {
-		shards = append(shards, sh)
-	}
-	n.mu.Unlock()
+	shards := n.shardList()
 	for _, sh := range shards {
 		sh.mu.Lock()
 		sh.handedOver = true
@@ -1123,12 +1138,7 @@ func (n *Node) fenceVolume(ctx context.Context, l catalogue.Lease, v catalogue.V
 // holder repeats both phases. Only tick calls it, so one phase B runs per
 // volume at a time.
 func (n *Node) finishTakeovers(ctx context.Context) {
-	n.mu.Lock()
-	shards := make([]*shard, 0, len(n.shards))
-	for _, sh := range n.shards {
-		shards = append(shards, sh)
-	}
-	n.mu.Unlock()
+	shards := n.shardList()
 	for _, sh := range shards {
 		sh.mu.Lock()
 		if !sh.leased || len(sh.fenced) == 0 {

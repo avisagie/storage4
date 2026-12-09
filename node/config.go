@@ -52,6 +52,11 @@ type Config struct {
 	SweepEvery     time.Duration
 	SweepMaxShards int
 	SweepDisabled  bool
+	// SerialReplicaCalls makes an owner call its replicas one after the other
+	// instead of in parallel. Slower (the fsyncs add up); the simulator uses
+	// it so that the order of replica calls, and with it every injected fault
+	// and every trace, is reproducible (docs/sim.md).
+	SerialReplicaCalls bool
 	// GCEvery is the period of the GC pass over the local disks (default
 	// 10 min); TrashRetention is how long the files of a deleted bucket stay
 	// in the disk's .trash before they are purged (default 24 h; negative:

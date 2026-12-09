@@ -248,7 +248,7 @@ func (w *World) kill(sn *simNode) {
 	_ = sn.n.Stop(ctx) // errors expected
 	cancel()
 	sn.n = nil
-	w.drainStale()
+	w.drainStale(sn)
 	for i, m := range sn.mems {
 		rg := w.subRng(uint64(sn.idx*100 + i))
 		m.Crash(rg, disk.CrashAny)
@@ -257,9 +257,13 @@ func (w *World) kill(sn *simNode) {
 	}
 }
 
-// drainStale lets the clock waiter a stopped node's maintenance loop left
-// behind fire, so that quiesce can count waiters exactly.
-func (w *World) drainStale() { w.advance(nodeTTL / 3) }
+// drainStale removes the clock waiter a stopped node's maintenance loop left
+// behind, so that quiesce counts waiters exactly and the clock never fires it
+// into nothing, then lets some time pass.
+func (w *World) drainStale(sn *simNode) {
+	sn.clk.cancelPending()
+	w.advance(nodeTTL / 3)
+}
 
 // restart brings a killed or stopped node back. After a kill the old
 // instance must first age out of the catalogue (NodeTTL).
@@ -321,7 +325,7 @@ func (w *World) cleanRestart() error {
 		w.note("  stop error: %v", err)
 	}
 	sn.n = nil
-	w.drainStale()
+	w.drainStale(sn)
 	for _, f := range sn.flts {
 		f.SetInjector(nil)
 	}
@@ -502,6 +506,7 @@ func (w *World) raceStep() error {
 		return nil
 	}
 	m := w.nm(b, name)
+	m.erasedClean = false // the racers may leave records behind
 	type racer struct {
 		sn   *simNode
 		h    sha
@@ -543,6 +548,7 @@ func (w *World) raceStep() error {
 	// been stored after either.
 	if len(acked) > 0 {
 		m.latest, m.unknown = &acked[0], map[sha]bool{}
+		m.dying, m.eraseUnknown = map[sha]bool{}, false
 		for _, h := range acked[1:] {
 			m.unknown[h] = true
 		}

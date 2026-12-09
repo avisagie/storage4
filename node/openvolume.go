@@ -57,13 +57,14 @@ type openVolume struct {
 	lastWrite atomic.Int64 // Unix nanoseconds on the injected clock
 	fsyncs    *counters
 	now       func() time.Time
+	serial    bool // call the replicas one after the other (Config.SerialReplicaCalls)
 }
 
-func newOpenVolume(vol catalogue.Volume, reps []replica, c *counters, now func() time.Time) *openVolume {
+func newOpenVolume(vol catalogue.Volume, reps []replica, c *counters, now func() time.Time, serial bool) *openVolume {
 	ov := &openVolume{
 		vol: vol, id: uint64(vol.ID), reps: reps, omap: nameindex.NewOpenMap(),
 		wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}),
-		fsyncs: c, now: now,
+		fsyncs: c, now: now, serial: serial,
 	}
 	ov.lastWrite.Store(now().UnixNano())
 	if len(reps) > 0 {
@@ -157,15 +158,21 @@ func (ov *openVolume) commit(batch []*appendReq) error {
 	}
 	res := make([]result, len(ov.reps))
 	start := ov.now()
-	var wg sync.WaitGroup
-	for i, rep := range ov.reps {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	if ov.serial {
+		for i, rep := range ov.reps {
 			res[i].locs, res[i].err = rep.append(entries)
-		}()
+		}
+	} else {
+		var wg sync.WaitGroup
+		for i, rep := range ov.reps {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				res[i].locs, res[i].err = rep.append(entries)
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 	ov.fsyncs.fsyncs.Add(1)
 	ov.fsyncs.fsyncNanos.Add(uint64(ov.now().Sub(start)))
 

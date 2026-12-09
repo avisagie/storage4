@@ -219,10 +219,30 @@ func (a *simAlarms) count(id node.AlarmID) int {
 type offsetClock struct {
 	base *clock.Fake
 	off  time.Duration
+	mu   sync.Mutex
+	last <-chan time.Time // the node's most recent After: its maintenance loop's pending wait
 }
 
-func (c *offsetClock) Now() time.Time                         { return c.base.Now().Add(c.off) }
-func (c *offsetClock) After(d time.Duration) <-chan time.Time { return c.base.After(d) }
+func (c *offsetClock) Now() time.Time { return c.base.Now().Add(c.off) }
+func (c *offsetClock) After(d time.Duration) <-chan time.Time {
+	ch := c.base.After(d)
+	c.mu.Lock()
+	c.last = ch
+	c.mu.Unlock()
+	return ch
+}
+
+// cancelPending removes the wait a stopped node's maintenance loop left on
+// the clock, so it is neither counted as a waiter nor fired later.
+func (c *offsetClock) cancelPending() {
+	c.mu.Lock()
+	ch := c.last
+	c.last = nil
+	c.mu.Unlock()
+	if ch != nil {
+		c.base.Cancel(ch)
+	}
+}
 
 // maxClockOffset bounds the per-node clock offsets: below the lease margin
 // (docs/handover.md §5), so offsets alone may hasten a handover but never let
@@ -352,7 +372,11 @@ func New(cfg Config) (*World, error) {
 func (w *World) nodeConfig(sn *simNode) node.Config {
 	return node.Config{NodeName: sn.name, DefaultShards: 2, LeaseTTL: nodeTTL,
 		VolumeMaxSize: 48 << 10, AllowSmallVolumes: true, VolumeIdle: 3 * time.Minute,
-		GCEvery: simGCEvery, TrashRetention: simTrashRetention}
+		GCEvery: simGCEvery, TrashRetention: simTrashRetention,
+		// Parallel replica calls make the order of messages, and so of every
+		// injected fault, depend on goroutine scheduling. Race steps keep them
+		// parallel (they are not reproducible anyway).
+		SerialReplicaCalls: !w.cfg.Races}
 }
 
 func (w *World) startNode(sn *simNode) error {
@@ -378,6 +402,10 @@ func (w *World) startNode(sn *simNode) error {
 		return fmt.Errorf("start %s: %w", sn.name, err)
 	}
 	sn.n = n
+	// The node's maintenance loop registers its timer on its own goroutine;
+	// wait for it, so the order of timers (the order ticks run in) is the
+	// order nodes started in.
+	w.quiesce()
 	return nil
 }
 
@@ -410,7 +438,7 @@ func (w *World) quiesce() {
 func (w *World) advance(d time.Duration) {
 	for d > 0 {
 		c := min(d, nodeTTL/3)
-		w.clk.Advance(c)
+		w.clk.AdvanceEach(c, w.quiesce)
 		w.quiesce()
 		d -= c
 	}

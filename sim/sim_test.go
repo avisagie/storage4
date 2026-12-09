@@ -61,11 +61,18 @@ func TestRacySeeds(t *testing.T) {
 	}
 }
 
+// The simulator is deterministic: the same seed gives the same trace, byte
+// for byte (race steps excepted: they run requests concurrently on purpose).
+// Seeds 24 and 261 were the last to differ while the clock woke all nodes at
+// once, replica calls ran in parallel and node code walked maps in random
+// order (2026-12-09, docs/sim.md "Determinism").
 func TestSameSeedSameTrace(t *testing.T) {
-	a := runSeed(t, Config{Seed: 2})
-	b := runSeed(t, Config{Seed: 2})
-	if a != b {
-		t.Fatalf("seed 2 is not reproducible: %016x vs %016x", a, b)
+	for _, seed := range []uint64{42, 2, 24, 261, 937} {
+		a := runSeed(t, Config{Seed: seed})
+		b := runSeed(t, Config{Seed: seed})
+		if a != b {
+			t.Fatalf("seed %d is not reproducible: %016x vs %016x", seed, a, b)
+		}
 	}
 }
 
