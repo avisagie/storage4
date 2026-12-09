@@ -55,9 +55,11 @@ type FS interface {
 	// MkdirAll creates dir and its parents. Not durable until SyncDir on
 	// the parent.
 	MkdirAll(dir string) error
-	// Rename atomically renames a file within the FS, replacing an existing
-	// target file. Directories cannot be renamed. Not durable until SyncDir
-	// on the directories involved.
+	// Rename atomically renames a file or a directory within the FS. An
+	// existing target file is replaced; an existing target directory is an
+	// error, and so is a directory renamed onto a file or into itself. A
+	// directory keeps its whole subtree. Not durable until SyncDir on the
+	// parent directories involved.
 	Rename(oldName, newName string) error
 	// Remove removes a file or an empty directory. Not durable until
 	// SyncDir.

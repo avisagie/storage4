@@ -290,6 +290,65 @@ func TestCrashRenameReplaceIsAtomicOrNotApplied(t *testing.T) {
 	}
 }
 
+func TestCrashDirectoryRenameIsWholeOrNotApplied(t *testing.T) {
+	// A directory renamed and the parent synced: after a crash the files
+	// are under the new name only. Not synced: old or new name, never both,
+	// never a mix, and the files that were synced are all there.
+	for _, sync := range []bool{true, false} {
+		for seed := uint64(0); seed < 100; seed++ {
+			m := NewMem(MemOptions{})
+			must(t, m.MkdirAll("b/s"))
+			must(t, m.SyncDir("."))
+			must(t, m.SyncDir("b"))
+			for _, n := range []string{"b/x", "b/s/y"} {
+				newFileWith(t, m, n, []byte(n), true)
+			}
+			must(t, m.SyncDir("b"))
+			must(t, m.SyncDir("b/s"))
+			must(t, m.MkdirAll(".trash"))
+			must(t, m.SyncDir("."))
+			must(t, m.Rename("b", ".trash/b.1"))
+			if sync {
+				must(t, m.SyncDir("."))
+				must(t, m.SyncDir(".trash"))
+			}
+			m.Crash(rng(seed), CrashAny)
+			_, errOld := m.Stat("b")
+			_, errNew := m.Stat(".trash/b.1")
+			if (errOld == nil) == (errNew == nil) {
+				t.Fatalf("sync=%v seed %d: old=%v new=%v", sync, seed, errOld, errNew)
+			}
+			if sync && errNew != nil {
+				t.Fatalf("seed %d: synced rename lost", seed)
+			}
+			root := "b"
+			if errNew == nil {
+				root = ".trash/b.1"
+			}
+			if got := readAll(t, m, root+"/x"); string(got) != "b/x" {
+				t.Fatalf("seed %d: x = %q", seed, got)
+			}
+			if got := readAll(t, m, root+"/s/y"); string(got) != "b/s/y" {
+				t.Fatalf("seed %d: y = %q", seed, got)
+			}
+		}
+	}
+}
+
+func TestPendingCreateInRenamedDirectoryFollowsIt(t *testing.T) {
+	m := NewMem(MemOptions{})
+	must(t, m.MkdirAll("d"))
+	must(t, m.SyncDir("."))
+	newFileWith(t, m, "d/x", []byte("x"), true)
+	must(t, m.Rename("d", "e"))
+	must(t, m.SyncDir("."))
+	must(t, m.SyncDir("e")) // the create is now pending on e
+	m.Crash(rng(1), CrashDropAll)
+	if got := readAll(t, m, "e/x"); string(got) != "x" {
+		t.Fatalf("got %q", got)
+	}
+}
+
 func TestCapacityENOSPC(t *testing.T) {
 	m := NewMem(MemOptions{Capacity: 1000})
 	f, err := m.OpenFile("a", Create)

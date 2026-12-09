@@ -197,9 +197,34 @@ var contractTests = []struct {
 		if _, err := fsys.Stat("a"); !errors.Is(err, ErrNotExist) {
 			t.Fatal(err)
 		}
-		must(t, fsys.MkdirAll("d"))
-		if err := fsys.Rename("d", "e"); err == nil {
-			t.Fatal("renamed a directory")
+		must(t, fsys.MkdirAll("d/sub"))
+		must(t, WriteFileAtomic(fsys, "d/f", []byte("f")))
+		must(t, WriteFileAtomic(fsys, "d/sub/g", []byte("g")))
+		must(t, fsys.Rename("d", "e"))
+		if _, err := fsys.Stat("d"); !errors.Is(err, ErrNotExist) {
+			t.Fatal(err)
+		}
+		if got := readAll(t, fsys, "e/f"); string(got) != "f" {
+			t.Fatalf("got %q", got)
+		}
+		if got := readAll(t, fsys, "e/sub/g"); string(got) != "g" {
+			t.Fatalf("got %q", got)
+		}
+		if names, err := fsys.ReadDir("e"); err != nil || !slices.Equal(names, []string{"f", "sub"}) {
+			t.Fatal(names, err)
+		}
+		must(t, fsys.MkdirAll("other"))
+		if err := fsys.Rename("e", "other"); err == nil {
+			t.Fatal("replaced a directory")
+		}
+		if err := fsys.Rename("e", "b"); err == nil {
+			t.Fatal("directory replaced a file")
+		}
+		if err := fsys.Rename("b", "other"); err == nil {
+			t.Fatal("file replaced a directory")
+		}
+		if err := fsys.Rename("e", "e/sub/x"); err == nil {
+			t.Fatal("directory renamed into itself")
 		}
 		if err := fsys.Rename("nope", "x"); !errors.Is(err, ErrNotExist) {
 			t.Fatal(err)

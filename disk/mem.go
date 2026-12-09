@@ -264,22 +264,76 @@ func (m *Mem) Rename(oldName, newName string) error {
 	if err := checkPath(newName); err != nil {
 		return err
 	}
-	if n.isDir {
-		return fmt.Errorf("rename %s: directories cannot be renamed", oldName)
+	if oldName == "." || newName == "." {
+		return fmt.Errorf("rename %s to %s: %w", oldName, newName, ErrInvalidPath)
 	}
 	if t, ok := m.live[newName]; ok && t.isDir {
 		return fmt.Errorf("rename to %s: is a directory", newName)
+	}
+	if n.isDir {
+		if t, ok := m.live[newName]; ok && !t.isDir {
+			return fmt.Errorf("rename to %s: not a directory", newName)
+		}
+		if strings.HasPrefix(newName, oldName+"/") {
+			return fmt.Errorf("rename %s into itself", oldName)
+		}
 	}
 	nd, err := m.parentDir(newName)
 	if err != nil {
 		return err
 	}
-	m.live[newName] = n
-	if newName != oldName {
-		delete(m.live, oldName)
+	if n.isDir && newName != oldName {
+		// The whole subtree changes name, and so do the pending name
+		// operations inside it: their directories are now under newName.
+		moveSubtree(m.live, oldName, newName)
+		for _, op := range m.nsPend {
+			op.a = reprefix(op.a, oldName, newName)
+			op.b = reprefix(op.b, oldName, newName)
+			for d := range op.dirsLeft {
+				if r := reprefix(d, oldName, newName); r != d {
+					delete(op.dirsLeft, d)
+					op.dirsLeft[r] = true
+				}
+			}
+		}
+	} else {
+		m.live[newName] = n
+		if newName != oldName {
+			delete(m.live, oldName)
+		}
 	}
 	m.addNS(&nsOp{kind: nsRename, a: oldName, b: newName}, path.Dir(oldName), nd)
 	return nil
+}
+
+// reprefix replaces the path prefix from by to in name (name == from or
+// below it) and leaves other names alone.
+func reprefix(name, from, to string) string {
+	switch {
+	case name == from:
+		return to
+	case strings.HasPrefix(name, from+"/"):
+		return to + name[len(from):]
+	}
+	return name
+}
+
+// moveSubtree renames from and everything below it to to in ns.
+func moveSubtree(ns map[string]*memNode, from, to string) {
+	var keys []string
+	for k := range ns {
+		if k == from || strings.HasPrefix(k, from+"/") {
+			keys = append(keys, k)
+		}
+	}
+	nodes := make([]*memNode, len(keys))
+	for i, k := range keys {
+		nodes[i] = ns[k]
+		delete(ns, k)
+	}
+	for i, k := range keys {
+		ns[reprefix(k, from, to)] = nodes[i]
+	}
 }
 
 // Remove implements FS.
@@ -336,9 +390,13 @@ func (m *Mem) applyNS(ns map[string]*memNode, op *nsOp) {
 		delete(ns, op.a)
 	case nsRename:
 		if n, ok := ns[op.a]; ok {
-			ns[op.b] = n
-			if op.a != op.b {
-				delete(ns, op.a)
+			if n.isDir && op.a != op.b {
+				moveSubtree(ns, op.a, op.b)
+			} else {
+				ns[op.b] = n
+				if op.a != op.b {
+					delete(ns, op.a)
+				}
 			}
 		}
 	}

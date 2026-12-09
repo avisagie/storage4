@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // OS is an FS on a real directory. It never reaches outside its root.
@@ -101,8 +102,20 @@ func (o *OS) Rename(oldName, newName string) error {
 	if err != nil {
 		return err
 	}
-	if st, err := os.Stat(op); err == nil && st.IsDir() {
-		return fmt.Errorf("rename %s: directories cannot be renamed", oldName)
+	if oldName == "." || newName == "." {
+		return fmt.Errorf("rename %s to %s: %w", oldName, newName, ErrInvalidPath)
+	}
+	st, err := os.Stat(op)
+	if err != nil {
+		return err
+	}
+	if t, err := os.Stat(np); err == nil && (t.IsDir() || st.IsDir()) {
+		// Same rule as Mem: a directory is never replaced and never
+		// replaces a file.
+		return fmt.Errorf("rename to %s: target exists and a directory is involved", newName)
+	}
+	if st.IsDir() && strings.HasPrefix(newName, oldName+"/") {
+		return fmt.Errorf("rename %s into itself", oldName)
 	}
 	return os.Rename(op, np)
 }
