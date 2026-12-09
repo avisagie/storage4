@@ -186,6 +186,11 @@ const (
 type Replica struct {
 	Disk  DiskID
 	State ReplicaState
+	// ErasePending: the disk has erasures of this volume it has not applied
+	// yet (erase-stale). Such a replica may still hold erased data, so readers
+	// try other replicas first and use it only as a last resort. Derived from
+	// the erasure targets, so it cannot drift from them.
+	ErasePending bool
 }
 
 // Volume is a volume's catalogue record.

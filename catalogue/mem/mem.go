@@ -308,10 +308,21 @@ func (c *Catalogue) snapshot(r *volRow) catalogue.Volume {
 	v.CreatedAt, v.SealedAt = tm(r.created), tm(r.sealedMs)
 	v.Replicas = make([]catalogue.Replica, 0, len(r.replicas))
 	for d, s := range r.replicas {
-		v.Replicas = append(v.Replicas, catalogue.Replica{Disk: d, State: s})
+		v.Replicas = append(v.Replicas, catalogue.Replica{Disk: d, State: s, ErasePending: c.erasePending(v.ID, d)})
 	}
 	slices.SortFunc(v.Replicas, func(a, b catalogue.Replica) int { return slices.Compare(a.Disk[:], b.Disk[:]) })
 	return v
+}
+
+// erasePending reports whether disk has unapplied erasures of vol. Called
+// with c.mu held.
+func (c *Catalogue) erasePending(vol catalogue.VolumeID, disk catalogue.DiskID) bool {
+	for t, applied := range c.targets {
+		if applied == 0 && t.disk == disk && t.e.vol == vol {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Catalogue) OpenVolume(ctx context.Context, l catalogue.Lease, p catalogue.OpenParams) (catalogue.Volume, error) {

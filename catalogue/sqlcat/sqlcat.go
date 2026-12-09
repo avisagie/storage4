@@ -401,8 +401,13 @@ func scanVolume(r scanner) (catalogue.Volume, error) {
 	return v, nil
 }
 
+// replicaCols selects a replica row (alias r) with its erase-pending flag:
+// the disk has an unapplied erasure target of the volume.
+const replicaCols = "r.volume_id, r.disk_id, r.state, EXISTS (SELECT 1 FROM erasure_targets t " +
+	"WHERE t.volume_id = r.volume_id AND t.disk_id = r.disk_id AND t.applied_ms IS NULL)"
+
 // withReplicas fills Replicas of vols from the query, which must select
-// (volume_id, disk_id, state) ordered by volume_id, disk_id.
+// replicaCols (table alias r) ordered by volume_id, disk_id.
 func (c *Catalogue) withReplicas(ctx context.Context, tx *sql.Tx, vols []catalogue.Volume, q string, args ...any) error {
 	if len(vols) == 0 {
 		return nil
@@ -418,7 +423,8 @@ func (c *Catalogue) withReplicas(ctx context.Context, tx *sql.Tx, vols []catalog
 	defer rows.Close()
 	for rows.Next() {
 		var vid, did, state string
-		if err := rows.Scan(&vid, &did, &state); err != nil {
+		var pending bool
+		if err := rows.Scan(&vid, &did, &state, &pending); err != nil {
 			return err
 		}
 		v, err := catalogue.ParseVolumeID(vid)
@@ -430,7 +436,7 @@ func (c *Catalogue) withReplicas(ctx context.Context, tx *sql.Tx, vols []catalog
 			return err
 		}
 		if i, ok := idx[v]; ok {
-			vols[i].Replicas = append(vols[i].Replicas, catalogue.Replica{Disk: d, State: catalogue.ReplicaState(state)})
+			vols[i].Replicas = append(vols[i].Replicas, catalogue.Replica{Disk: d, State: catalogue.ReplicaState(state), ErasePending: pending})
 		}
 	}
 	return rows.Err()
@@ -578,7 +584,7 @@ func (c *Catalogue) GetVolume(ctx context.Context, id catalogue.VolumeID) (catal
 			return err
 		}
 		vs := []catalogue.Volume{v}
-		if err := c.withReplicas(ctx, tx, vs, "SELECT volume_id, disk_id, state FROM volume_replicas WHERE volume_id = ? ORDER BY disk_id", id.String()); err != nil {
+		if err := c.withReplicas(ctx, tx, vs, "SELECT "+replicaCols+" FROM volume_replicas r WHERE r.volume_id = ? ORDER BY r.disk_id", id.String()); err != nil {
 			return err
 		}
 		v = vs[0]
@@ -614,14 +620,14 @@ func (c *Catalogue) listVolumes(ctx context.Context, q, rq string, args ...any) 
 func (c *Catalogue) ListShardVolumes(ctx context.Context, bucket string, shard int) ([]catalogue.Volume, error) {
 	return c.listVolumes(ctx,
 		"SELECT "+volumeCols+" FROM volumes WHERE bucket = ? AND shard = ? ORDER BY volume_number DESC",
-		"SELECT r.volume_id, r.disk_id, r.state FROM volume_replicas r JOIN volumes v ON v.volume_id = r.volume_id WHERE v.bucket = ? AND v.shard = ? ORDER BY r.volume_id, r.disk_id",
+		"SELECT "+replicaCols+" FROM volume_replicas r JOIN volumes v ON v.volume_id = r.volume_id WHERE v.bucket = ? AND v.shard = ? ORDER BY r.volume_id, r.disk_id",
 		bucket, shard)
 }
 
 func (c *Catalogue) ListDiskVolumes(ctx context.Context, disk catalogue.DiskID) ([]catalogue.Volume, error) {
 	return c.listVolumes(ctx,
 		"SELECT "+volumeCols+" FROM volumes WHERE volume_id IN (SELECT volume_id FROM volume_replicas WHERE disk_id = ?) ORDER BY volume_id",
-		"SELECT volume_id, disk_id, state FROM volume_replicas WHERE volume_id IN (SELECT volume_id FROM volume_replicas WHERE disk_id = ?) ORDER BY volume_id, disk_id",
+		"SELECT "+replicaCols+" FROM volume_replicas r WHERE r.volume_id IN (SELECT volume_id FROM volume_replicas WHERE disk_id = ?) ORDER BY r.volume_id, r.disk_id",
 		disk.String())
 }
 
@@ -630,7 +636,7 @@ func (c *Catalogue) ListNodeUnsealedVolumes(ctx context.Context, node catalogue.
 	prefix := fmt.Sprintf("%04x%%", uint16(node))
 	return c.listVolumes(ctx,
 		"SELECT "+volumeCols+" FROM volumes WHERE volume_id LIKE ? AND state <> 'sealed' ORDER BY volume_id",
-		"SELECT r.volume_id, r.disk_id, r.state FROM volume_replicas r JOIN volumes v ON v.volume_id = r.volume_id "+
+		"SELECT "+replicaCols+" FROM volume_replicas r JOIN volumes v ON v.volume_id = r.volume_id "+
 			"WHERE v.volume_id LIKE ? AND v.state <> 'sealed' ORDER BY r.volume_id, r.disk_id",
 		prefix)
 }

@@ -110,6 +110,7 @@ func Run(t *testing.T, f Factory) {
 		"Fencing":               testFencing,
 		"Replicas":              testReplicas,
 		"Erasures":              testErasures,
+		"ErasePendingFlag":      testErasePendingFlag,
 		"Cluster":               testCluster,
 		"Heartbeat":             testHeartbeat,
 		"HeartbeatRenewsLeases": testHeartbeatRenewsLeases,
@@ -454,6 +455,61 @@ func testReplicas(t *testing.T, f Factory) {
 	if g.Replicas[2].State != catalogue.ReplicaOK {
 		t.Fatalf("%+v", g.Replicas)
 	}
+}
+
+// pendingOf returns the erase-pending flag of every replica of the volume,
+// as the three read paths report it.
+func pendingOf(t *testing.T, e *env, v catalogue.Volume, disks ...catalogue.DiskID) map[catalogue.DiskID]bool {
+	t.Helper()
+	read := map[string][]catalogue.Volume{}
+	g, err := e.c.GetVolume(e.ctx, v.ID)
+	e.must(err)
+	read["get"] = []catalogue.Volume{g}
+	vs, err := e.c.ListShardVolumes(e.ctx, v.Bucket, v.Shard)
+	e.must(err)
+	read["shard"] = vs
+	vs, err = e.c.ListDiskVolumes(e.ctx, disks[0])
+	e.must(err)
+	read["disk"] = vs
+	out := map[catalogue.DiskID]bool{}
+	for name, vols := range read {
+		for _, got := range vols {
+			if got.ID != v.ID {
+				continue
+			}
+			for _, r := range got.Replicas {
+				if prev, ok := out[r.Disk]; ok && prev != r.ErasePending {
+					t.Fatalf("%s: replica %v disagrees: %v", name, r.Disk, r.ErasePending)
+				}
+				out[r.Disk] = r.ErasePending
+			}
+		}
+	}
+	return out
+}
+
+func testErasePendingFlag(t *testing.T, f Factory) {
+	e := newEnv(t, f)
+	e.cluster(2)
+	e.bucket("b", 1)
+	l := e.lease("b", 0, 1)
+	v := e.open(l, 1, disk(11), disk(21))
+	other := e.open(l, 2, disk(11), disk(21))
+	want := func(got map[catalogue.DiskID]bool, a, b bool) {
+		t.Helper()
+		if got[disk(11)] != a || got[disk(21)] != b {
+			t.Fatalf("pending flags %v, want %v %v", got, a, b)
+		}
+	}
+	want(pendingOf(t, e, v, disk(11)), false, false)
+	loc := catalogue.Locator{Volume: v.ID, Seq: 1, Check: 7}
+	e.must(e.c.AddErasures(e.ctx, l, []catalogue.Locator{loc}))
+	want(pendingOf(t, e, v, disk(11)), true, true)
+	want(pendingOf(t, e, other, disk(11)), false, false) // per volume
+	e.must(e.c.MarkErasureApplied(e.ctx, disk(11), []catalogue.Locator{loc}))
+	want(pendingOf(t, e, v, disk(11)), false, true)
+	e.must(e.c.MarkErasureApplied(e.ctx, disk(21), []catalogue.Locator{loc}))
+	want(pendingOf(t, e, v, disk(11)), false, false)
 }
 
 func testErasures(t *testing.T, f Factory) {
