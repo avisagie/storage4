@@ -51,8 +51,8 @@ Not changed: on-disk format, HTTP API (`DELETE` was specified), the erasure sema
 
 ## 7. Open questions for the human
 
-- **D1:** `erase_stale` column in `0001_initial.sql` (recommended; no deployments) or a new migration.
-- **D2:** 8b without catalogue reconstruction (recommended), reconstruction as its own reviewed step.
-- **D3:** Erase fast path (owner pushes the verb) as well as the pull worker, or pull only? Recommendation: both; the push makes `DELETE` effective within a round trip when all replicas are up, and costs one idempotent RPC per replica.
-- **D4:** An erase of a name with a version in the open volume seals that volume (item 3). Alternative: erase open volumes in place anyway (needs a format-crash analysis). Recommendation: seal.
-- **D5:** `DELETE` of a name in a bucket that is read-only or restored: `410` / refuse? Recommendation: same as PUT for deleted buckets (`410`), allowed for `restored` (erasure must still work there).
+- **D1 (decided 2026-12-09):** `erase_stale` column goes into `0001_initial.sql` (no deployments), with a contract test.
+- **D2 (decided 2026-12-09):** 8b is verify + index rebuild only. Catalogue reconstruction is a later, separately reviewed step.
+- **D3 (decided 2026-12-09):** both. The shard owner pushes the `erase` verb to the three replicas, and the pull worker catches up the rest.
+- **D4 (decided 2026-12-09):** an erase of a name with a version in the open volume seals that volume first. **Open issue:** a workload that erases often can cause many early seals (small volumes). The current use case should not need it. Revisit if erasures become frequent (alternative: erase in an open volume, which needs a format-crash analysis).
+- **D5 (decided 2026-12-09):** `DELETE` of a name answers `410` in a deleted bucket and is allowed in a `restored` bucket.
