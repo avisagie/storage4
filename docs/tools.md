@@ -1,6 +1,6 @@
 # Milestone 8: erasure, scan, repair, admin (design note)
 
-Status: **design reviewed, decisions D1-D5 made (2026-12-09).** 8a (name erasure) implemented 2026-12-09; 8b-8d open. Human gates (CLAUDE.md, `mvp-plan.md`): **erasure** (8a) and anything that deletes data. Sources: design-notes §11 (erasure), §9 (scan realities), `docs/format-v1.md` §7 (erase in place), `docs/volume.md` (`volume.Erase` exists), `docs/catalogue.md` (`Erasures`, `AddReplica` exist), the milestone-6 requirements in `mvp-plan.md`.
+Status: **design reviewed, decisions D1-D5 made (2026-12-09).** 8a (name erasure) implemented 2026-12-09; 8b (scan verify, index rebuild) implemented 2026-12-09; 8c-8d open. Human gates (CLAUDE.md, `mvp-plan.md`): **erasure** (8a) and anything that deletes data. Sources: design-notes §11 (erasure), §9 (scan realities), `docs/format-v1.md` §7 (erase in place), `docs/volume.md` (`volume.Erase` exists), `docs/catalogue.md` (`Erasures`, `AddReplica` exist), the milestone-6 requirements in `mvp-plan.md`.
 
 ## 1. What exists
 
@@ -74,3 +74,17 @@ Not changed: on-disk format, HTTP API (`DELETE` was specified), the erasure sema
 - **D3 (decided 2026-12-09):** both. The shard owner pushes the `erase` verb to the three replicas, and the pull worker catches up the rest.
 - **D4 (decided 2026-12-09):** an erase of a name with a version in the open volume seals that volume first. **Open issue:** a workload that erases often can cause many early seals (small volumes). The current use case should not need it. Revisit if erasures become frequent (alternative: erase in an open volume, which needs a format-crash analysis).
 - **D5 (decided 2026-12-09):** `DELETE` of a name answers `410` in a deleted bucket and is allowed in a `restored` bucket.
+
+## 8. 8b as implemented (2026-12-09)
+
+Package `scan`, library only (flags are milestone 9). `Verify(ctx, cat, []Disk{ID, FS})` is read-only; `Rebuild(report, disks, apply)` rewrites `.idx` and `.nidx` of the replicas the report names and lists them without `apply` (dry run). Volume files and the catalogue are never written (D2).
+
+**Contract.** The tool sees exactly the disks it is given and compares replicas only among them, with no node-to-node traffic and no node running. It reads the catalogue (`ListBuckets`, `ListDiskVolumes`) for what should exist. A replica on a disk not passed in is reported as a missing file, not compared. Cross-node comparison therefore means giving it every disk (mounts, or one run per host and merging reports later).
+
+**Findings.** Damage: `missing-file` (ok replica of a sealed volume, file absent), `bad-header`, `not-sealed` (catalogue says sealed, file does not end in its seal), `seal-mismatch` (length or count differs from the catalogue), `tail` (bytes after the seal), `replica-differ` (two sealed replicas differ in a record or in the seal's length, count or last seq). Repairable by `Rebuild`: `idx-stale`, `nidx-stale` (missing, undecodable, damaged, disagreeing with the volume, or lacking the newest record of a name). Informational: `unknown-volume`, `stray` (replica failed or lost), `erase-pending` (replicas differ only in erased records: the node's erase pass finishes it; scan does not), `unsealed-missing` (an ok replica of an open or sealing volume has no file: nothing was acknowledged there, since an ack needs every replica).
+
+Not checked: seq gaps (a seq is never reused after a failed append, so gaps are legal); unsealed volumes' contents (recovery owns torn tails); payload bytes against their hash (the record CRC covers them; no keys needed). Seal records carry a per-replica random check value, so only the seal's content is compared.
+
+**Sim.** Event `INDEX DAMAGE` (remove or garble a random `.idx`/`.nidx`, own random stream); at the settle `checkScan`: no damage findings, a dry-run rebuild changes nothing, a real rebuild leaves no repairable finding. Reads under damage are covered by the existing oracle.
+
+**Open issue (found by the sim, 2026-12-09): lost `.idx` plus a torn erase.** Erasing a record needs its offset, found through the volume's `.idx` (or a scan). A replica whose erase was torn (header CRC broken, format-v1 §7) stops a scan at that record, so if its `.idx` is also lost, a rebuilt index no longer contains the record and the erase can never complete (`record does not match locator`, retried every pass). Only repair from another replica (8c) fixes it. The sim does not combine the two faults (INDEX DAMAGE skips the `.idx` of volumes with pending erasures on that disk). Related: `scan rebuild` of an `.idx` of a replica with a torn erase head would likewise lose entries past the tear, so run `Verify` and repair first.

@@ -613,6 +613,10 @@ func (w *World) Step() error {
 			return err
 		}
 	}
+	// Index damage likewise.
+	if w.stepNo > 8 && w.subRng(0x1d7).IntN(25) == 0 {
+		w.damageIndex()
+	}
 	switch p := w.rng.IntN(100); {
 	case p < 40:
 		b, name := w.pickName()
@@ -717,6 +721,9 @@ func (w *World) Run() error {
 		return fail(err)
 	}
 	if err := w.checkErasedSettled(); err != nil {
+		return fail(err)
+	}
+	if err := w.checkScan(); err != nil {
 		return fail(err)
 	}
 	return nil
