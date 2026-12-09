@@ -24,9 +24,19 @@ type sha = [32]byte
 type nameModel struct {
 	latest  *sha
 	unknown map[sha]bool
+	// Erasure (docs/tools.md §3, invariant 16). dying: contents that were
+	// readable when an erasure was acknowledged; a GET may still return them
+	// until every replica has applied it, never anything older. eraseUnknown:
+	// a DELETE failed without an answer, so the latest may or may not be
+	// erased. erasedClean: the last event on the name was an acknowledged
+	// erasure (no PUT attempted since): at the settle no live record of it may
+	// be left on any disk.
+	dying        map[sha]bool
+	eraseUnknown bool
+	erasedClean  bool
 }
 
-func (m *nameModel) certain() bool { return m.latest != nil && len(m.unknown) == 0 }
+func (m *nameModel) certain() bool { return m.latest != nil && len(m.unknown) == 0 && !m.eraseUnknown }
 
 // A PUT that failed without an answer may have been stored, and may become
 // visible later; the node makes no promise either way (docs/sim.md §4).
@@ -37,7 +47,7 @@ func (w *World) nm(bucket, name string) *nameModel {
 	k := w.key(bucket, name)
 	m := w.model[k]
 	if m == nil {
-		m = &nameModel{unknown: map[sha]bool{}}
+		m = &nameModel{unknown: map[sha]bool{}, dying: map[sha]bool{}}
 		w.model[k] = m
 	}
 	return m
@@ -72,6 +82,7 @@ func (w *World) putVia(sn *simNode, bucket, name string, body []byte) error {
 	w.bodies[h] = body
 	certainBefore := m.certain()
 	identicalToLatest := certainBefore && *m.latest == h
+	m.erasedClean = false // an attempted PUT may leave a record behind
 	r, rerr := w.routed(sn, http.MethodPut, bucket, name, body)
 	w.note("PUT %s/%s node=%s len=%d -> %d", bucket, name, sn.name, len(body), r.code)
 	if w.lastUncertain {
@@ -97,11 +108,13 @@ func (w *World) applyPut(m *nameModel, h sha, identicalToLatest bool, code int) 
 			return fmt.Errorf("invariant 3: PUT identical to the latest version answered 201 (stored a duplicate)")
 		}
 		m.latest, m.unknown = &h, map[sha]bool{}
+		m.dying, m.eraseUnknown = map[sha]bool{}, false
 	case http.StatusOK:
 		if !(m.latest != nil && *m.latest == h) && !m.unknown[h] {
 			return fmt.Errorf("invariant 3: PUT answered 200 (identical) but the content is not the latest version")
 		}
 		m.latest, m.unknown = &h, map[sha]bool{}
+		m.dying, m.eraseUnknown = map[sha]bool{}, false
 	default:
 		m.unknown[h] = true
 	}
@@ -131,7 +144,7 @@ func (w *World) applyGet(bucket, name string, m *nameModel, r response) error {
 	switch {
 	case r.code == http.StatusOK:
 		h := sha256.Sum256(r.body)
-		if !(m.latest != nil && *m.latest == h) && !m.unknown[h] {
+		if !(m.latest != nil && *m.latest == h) && !m.unknown[h] && !m.dying[h] {
 			want := -1
 			if m.latest != nil {
 				want = len(w.bodies[*m.latest])
@@ -141,13 +154,22 @@ func (w *World) applyGet(bucket, name string, m *nameModel, r response) error {
 		// Observing an unacknowledged content makes it the latest we know of,
 		// but a failed PUT may surface later, so the other unknowns stay
 		// possible until a newer PUT is acknowledged.
+		if m.dying[h] && !m.unknown[h] && (m.latest == nil || *m.latest != h) {
+			break // content of an erasure still being applied: not a new latest
+		}
 		if m.latest == nil || *m.latest != h {
 			m.latest = &h
 			delete(m.unknown, h)
 		}
 	case r.code == http.StatusNotFound:
-		if m.latest != nil {
+		if m.latest != nil && !m.eraseUnknown {
 			return fmt.Errorf("invariant 1: acknowledged %s/%s is gone (404)", bucket, name)
+		}
+		if m.eraseUnknown && m.latest != nil {
+			// The erasure was recorded after all: what was readable may still
+			// show on a replica that has not applied it, nothing else.
+			m.dying[*m.latest] = true
+			m.latest, m.eraseUnknown = nil, false
 		}
 	}
 	return nil
@@ -579,6 +601,12 @@ func (w *World) Step() error {
 			return err
 		}
 	}
+	// Name erasure likewise has its own stream.
+	if w.stepNo > 5 && w.subRng(0xe4a).IntN(14) == 0 {
+		if err := w.eraseName(); err != nil {
+			return err
+		}
+	}
 	switch p := w.rng.IntN(100); {
 	case p < 40:
 		b, name := w.pickName()
@@ -682,6 +710,9 @@ func (w *World) Run() error {
 	if err := w.checkGCSettled(); err != nil {
 		return fail(err)
 	}
+	if err := w.checkErasedSettled(); err != nil {
+		return fail(err)
+	}
 	return nil
 }
 
@@ -762,4 +793,52 @@ func (w *World) checkDeletedAnswer(method, bucket string, code int) error {
 func (w *World) inDeleteWindow(bucket string) bool {
 	d, ok := w.deleted[bucket]
 	return ok && w.clk.Now().Sub(d.at) < nodeTTL
+}
+
+// ---- name erasure ----
+
+// eraseName sends DELETE for a name, preferring names with a known version,
+// and updates the oracle (docs/tools.md §3.7).
+func (w *World) eraseName() error {
+	rng := w.subRng(0xe4b)
+	bucket := w.buckets[rng.IntN(len(w.buckets))]
+	name := fmt.Sprintf("dir/f%d", rng.IntN(w.cfg.Names))
+	for range 8 {
+		if m := w.model[w.key(bucket, name)]; m != nil && m.latest != nil {
+			break
+		}
+		bucket = w.buckets[rng.IntN(len(w.buckets))]
+		name = fmt.Sprintf("dir/f%d", rng.IntN(w.cfg.Names))
+	}
+	sn := w.entry()
+	m := w.nm(bucket, name)
+	r, rerr := w.routed(sn, http.MethodDelete, bucket, name, nil)
+	w.note("ERASE %s/%s node=%s -> %d", bucket, name, sn.name, r.code)
+	if rerr != nil {
+		return rerr
+	}
+	if _, ok := w.deleted[bucket]; ok {
+		return w.checkDeletedAnswer(http.MethodDelete, bucket, r.code)
+	}
+	switch {
+	case r.code == http.StatusAccepted:
+		w.markDying(m)
+		m.latest, m.eraseUnknown, m.erasedClean = nil, false, true
+	case r.code == http.StatusNotFound || r.code == http.StatusGone:
+		// The bucket does not exist (yet) or is gone: nothing recorded.
+	default:
+		// No answer: the erasure may or may not have been recorded.
+		if m.latest != nil {
+			m.eraseUnknown = true
+		}
+	}
+	return nil
+}
+
+// markDying remembers what was readable before an erasure: it may still be
+// read until every replica has applied the erasure.
+func (w *World) markDying(m *nameModel) {
+	if m.latest != nil {
+		m.dying[*m.latest] = true
+	}
 }

@@ -6,11 +6,13 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
 	"strings"
 
 	"storage4/catalogue"
 	"storage4/disk"
+	"storage4/format"
 	"storage4/node"
 	"storage4/volume"
 )
@@ -191,7 +193,13 @@ func (w *World) checkVolume(bucket string, v catalogue.Volume, open map[uint64]d
 		if err != nil {
 			return fmt.Errorf("invariant 5: volume %016x replica %x: %w", v.ID, f.disk[:2], err)
 		}
-		if v.State == catalogue.VolumeSealed && v.RecordCount > 0 {
+		// A replica with unapplied erasures may hold an erase whose head write
+		// was torn: that record is invalid until the retry, so the valid prefix
+		// ends before it and the seal is out of reach (format-v1 §7: "an
+		// unfinished erasure, not corruption"). The exemption ends with the
+		// erasure: checkErasedSettled checks every replica again once none is
+		// pending (approved 2026-12-09, docs/tools.md §3).
+		if v.State == catalogue.VolumeSealed && v.RecordCount > 0 && !erasePending(v, f.disk) {
 			if !res.Sealed || res.Seal == nil || int64(res.Seal.CommittedLength) != v.CommittedLength || res.Seal.RecordCount != v.RecordCount {
 				return fmt.Errorf("invariant 7: sealed volume %016x replica %x does not end in the seal the catalogue recorded (scan sealed=%v end=%d size=%d, catalogue committed=%d records=%d epoch=%d)",
 					uint64(v.ID), f.disk[:2], res.Sealed, res.End, len(f.data), v.CommittedLength, v.RecordCount, v.Epoch)
@@ -200,7 +208,29 @@ func (w *World) checkVolume(bucket string, v catalogue.Volume, open map[uint64]d
 	}
 	switch v.State {
 	case catalogue.VolumeSealed:
-		for _, f := range files {
+		// Records on the erasure list may differ between replicas (erased on
+		// some, not yet on others) and change after the seal: they are masked
+		// before replicas are compared. Everything else must stay identical.
+		erased, err := w.erasedSeqs(v)
+		if err != nil {
+			return err
+		}
+		raw := make([][]byte, len(files))
+		for i := range files {
+			raw[i] = files[i].data
+		}
+		allRanges := recordRanges(raw, nil) // nil: every record
+		ranges := map[uint32][2]int64{}
+		for seq := range erased {
+			if r, ok := allRanges[seq]; ok {
+				ranges[seq] = r
+			}
+		}
+		masked := make([][]byte, len(files))
+		for i := range files {
+			masked[i] = maskRanges(files[i].data, ranges)
+		}
+		for i, f := range files {
 			// CLAUDE.md: replicas agree up to the committed length. The seal
 			// record that follows is compared by SealRecordsAgree (reported,
 			// not asserted: see docs/sim.md "Findings").
@@ -208,15 +238,15 @@ func (w *World) checkVolume(bucket string, v catalogue.Volume, open map[uint64]d
 			if v.RecordCount == 0 || len(f.data) < cl || len(files[0].data) < cl {
 				continue
 			}
-			if !bytes.Equal(f.data[:cl], files[0].data[:cl]) {
+			if !bytes.Equal(masked[i][:cl], masked[0][:cl]) {
 				return fmt.Errorf("invariant 7: sealed volume %016x (epoch %d, %d records, committed %d): replicas %x and %x differ below the committed length (%s)", v.ID, v.Epoch, v.RecordCount, v.CommittedLength, files[0].disk[:2], f.disk[:2], describeDiff(files[0].data, f.data))
 			}
 			key := fmt.Sprintf("%x/%x", v.ID, f.disk)
-			h := sha256.Sum256(f.data)
-			if prev, seen := w.sealedHash[key]; seen && prev != h {
+			if prev, seen := w.sealedHash[key]; seen && !sameAs(prev, f.data, erased) {
 				return fmt.Errorf("sealed volume %016x replica %x changed after sealing (restarted owner appended or wrote)", v.ID, f.disk[:2])
+			} else if !seen {
+				w.sealedHash[key] = snapshotOf(f.data, allRanges)
 			}
-			w.sealedHash[key] = h
 		}
 	case catalogue.VolumeOpen:
 		if ov, ok := open[uint64(v.ID)]; ok {
@@ -586,4 +616,230 @@ func (w *World) checkGCSettled() error {
 		}
 	}
 	return nil
+}
+
+// erasePending reports whether the catalogue lists unapplied erasures for the
+// volume's replica on disk.
+func erasePending(v catalogue.Volume, disk catalogue.DiskID) bool {
+	for _, r := range v.Replicas {
+		if r.Disk == disk {
+			return r.ErasePending
+		}
+	}
+	return false
+}
+
+// erasedSeqs returns the seqs of volume v on the catalogue's erasure list.
+func (w *World) erasedSeqs(v catalogue.Volume) (map[uint32]bool, error) {
+	list, err := w.cat.ShardErasures(context.Background(), v.Bucket, v.Shard)
+	if err != nil {
+		return nil, err
+	}
+	var out map[uint32]bool
+	for _, l := range list {
+		if l.Volume == v.ID {
+			if out == nil {
+				out = map[uint32]bool{}
+			}
+			out[l.Seq] = true
+		}
+	}
+	return out, nil
+}
+
+// recordRanges returns the byte ranges of the records with the given seqs
+// found by scanning the files. A replica with a torn erase head scans short,
+// so ranges are merged over all replicas (replicas agree on offsets).
+func recordRanges(files [][]byte, seqs map[uint32]bool) map[uint32][2]int64 {
+	out := map[uint32][2]int64{}
+	if seqs != nil && len(seqs) == 0 {
+		return out
+	}
+	for _, data := range files {
+		m := disk.NewMem(disk.MemOptions{})
+		f, err := m.OpenFile("v", disk.Write|disk.Create)
+		if err != nil || len(data) < 64 {
+			continue
+		}
+		if _, err := f.WriteAt(data, 0); err != nil {
+			continue
+		}
+		_, _ = volume.Scan(f, func(r volume.Rec) error {
+			if seqs == nil || seqs[r.Seq] {
+				out[r.Seq] = [2]int64{r.Off, r.Off + int64(r.Len)}
+			}
+			return nil
+		})
+	}
+	return out
+}
+
+// maskRanges returns a copy of data with the ranges zeroed, so replicas that
+// differ only in erased records compare equal.
+func maskRanges(data []byte, ranges map[uint32][2]int64) []byte {
+	if len(ranges) == 0 {
+		return data
+	}
+	out := append([]byte(nil), data...)
+	for _, r := range ranges {
+		if r[1] <= int64(len(out)) {
+			clear(out[r[0]:r[1]])
+		}
+	}
+	return out
+}
+
+// checkErasedSettled: invariant 16. After the faults stopped and the nodes'
+// erase passes ran, every erasure on the list is applied on the disks of live
+// nodes, and no live record of a name whose last event was an acknowledged
+// erasure is left on any such disk; such a name reads as 404.
+func (w *World) checkErasedSettled() error {
+	ctx := context.Background()
+	for id, mem := range w.diskMem {
+		sn := w.nodeOfDisk(mem)
+		if sn == nil || sn.n == nil {
+			continue // a node that is down cannot apply anything
+		}
+		p, err := w.cat.PendingErasures(ctx, id, 1)
+		if err != nil {
+			return err
+		}
+		if len(p) > 0 {
+			return fmt.Errorf("invariant 16: erasure %x/%d is still pending on a disk of live node %s after the settle", uint64(p[0].Volume), p[0].Seq, sn.name)
+		}
+	}
+	// With no erasure pending, every replica of every sealed volume must again
+	// end in its seal (the exemption of checkVolume is over).
+	w.full = true
+	err := w.checkVolumes()
+	w.full = false
+	if err != nil {
+		return err
+	}
+	for key, m := range w.model {
+		if !m.erasedClean || len(m.unknown) > 0 || m.latest != nil {
+			continue
+		}
+		bucket, name, _ := strings.Cut(key, "/")
+		if _, gone := w.deleted[bucket]; gone {
+			continue
+		}
+		if n, where, err := w.liveCommittedRecords(bucket, name); err != nil {
+			return err
+		} else if n > 0 {
+			return fmt.Errorf("invariant 16: %d live record(s) of erased %s remain (%s) after the settle", n, key, where)
+		}
+		r := w.call(w.entry(), http.MethodGet, bucket, name, nil)
+		if r.code != http.StatusNotFound && r.code < 500 {
+			return fmt.Errorf("invariant 16: erased %s answers %d after the settle", key, r.code)
+		}
+	}
+	return nil
+}
+
+// nodeOfDisk returns the node whose disk is mem.
+func (w *World) nodeOfDisk(mem *disk.Mem) *simNode {
+	for _, sn := range w.nodes {
+		if slices.Contains(sn.mems, mem) {
+			return sn
+		}
+	}
+	return nil
+}
+
+// liveCommittedRecords counts the live records of name in the committed part
+// of the sealed volumes of bucket, on ok replicas on disks of live nodes. A
+// failed replica may hold unacknowledged records the erasure list cannot name
+// (docs/tools.md), and a down node cannot apply anything. Scope approved
+// 2026-12-09.
+func (w *World) liveCommittedRecords(bucket, name string) (int, string, error) {
+	ctx := context.Background()
+	bk, err := w.cat.GetBucket(ctx, bucket)
+	if err != nil {
+		return 0, "", nil
+	}
+	n, where := 0, ""
+	for s := range bk.Shards {
+		vols, err := w.cat.ListShardVolumes(ctx, bucket, s)
+		if err != nil {
+			return 0, "", err
+		}
+		for _, v := range vols {
+			if v.State != catalogue.VolumeSealed {
+				continue
+			}
+			for _, r := range v.Replicas {
+				mem := w.diskMem[r.Disk]
+				if sn := w.nodeOfDisk(mem); r.State != catalogue.ReplicaOK || sn == nil || sn.n == nil {
+					continue
+				}
+				f, err := mem.OpenFile(volume.Path(bucket, uint64(v.ID)), 0)
+				if err != nil {
+					continue
+				}
+				_, err = volume.Scan(f, func(rc volume.Rec) error {
+					if rc.Type == format.TypeFile && string(rc.Name) == name && rc.Off < v.CommittedLength {
+						n++
+						where = fmt.Sprintf("volume %016x seq %d on disk %x", uint64(v.ID), rc.Seq, r.Disk[:2])
+					}
+					return nil
+				})
+				_ = f.Close()
+				if err != nil {
+					return 0, "", err
+				}
+			}
+		}
+	}
+	return n, where, nil
+}
+
+// sealedSnap is what a sealed replica file looked like when first seen: the
+// byte range of each record, a hash of everything outside the records (header,
+// seal) and one hash per record. Records on the erasure list may change
+// afterwards (they are erased in place); nothing else may. Later files are
+// compared by the first snapshot's ranges, so a record with a torn erase head
+// does not hide the rest.
+type sealedSnap struct {
+	rest   [32]byte
+	ranges map[uint32][2]int64
+	recs   map[uint32][32]byte
+	size   int
+}
+
+func snapshotOf(data []byte, ranges map[uint32][2]int64) sealedSnap {
+	s := sealedSnap{ranges: ranges, size: len(data)}
+	s.rest, s.recs = s.split(data)
+	return s
+}
+
+// split hashes data by the snapshot's ranges.
+func (s sealedSnap) split(data []byte) ([32]byte, map[uint32][32]byte) {
+	recs := map[uint32][32]byte{}
+	rest := append([]byte(nil), data...)
+	for seq, r := range s.ranges {
+		if r[1] > int64(len(data)) {
+			continue
+		}
+		recs[seq] = sha256.Sum256(data[r[0]:r[1]])
+		clear(rest[r[0]:r[1]])
+	}
+	return sha256.Sum256(rest), recs
+}
+
+// sameAs: data is what prev saw, except for the records in erased.
+func sameAs(prev sealedSnap, data []byte, erased map[uint32]bool) bool {
+	if len(data) != prev.size {
+		return false
+	}
+	rest, recs := prev.split(data)
+	if rest != prev.rest {
+		return false
+	}
+	for seq, h := range prev.recs {
+		if !erased[seq] && recs[seq] != h {
+			return false
+		}
+	}
+	return true
 }

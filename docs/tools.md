@@ -1,6 +1,6 @@
 # Milestone 8: erasure, scan, repair, admin (design note)
 
-Status: **design reviewed, decisions D1-D5 made (2026-12-09).** Implementation in progress, 8a first. Human gates (CLAUDE.md, `mvp-plan.md`): **erasure** (8a) and anything that deletes data. Sources: design-notes §11 (erasure), §9 (scan realities), `docs/format-v1.md` §7 (erase in place), `docs/volume.md` (`volume.Erase` exists), `docs/catalogue.md` (`Erasures`, `AddReplica` exist), the milestone-6 requirements in `mvp-plan.md`.
+Status: **design reviewed, decisions D1-D5 made (2026-12-09).** 8a (name erasure) implemented 2026-12-09; 8b-8d open. Human gates (CLAUDE.md, `mvp-plan.md`): **erasure** (8a) and anything that deletes data. Sources: design-notes §11 (erasure), §9 (scan realities), `docs/format-v1.md` §7 (erase in place), `docs/volume.md` (`volume.Erase` exists), `docs/catalogue.md` (`Erasures`, `AddReplica` exist), the milestone-6 requirements in `mvp-plan.md`.
 
 ## 1. What exists
 
@@ -29,6 +29,24 @@ Each step starts with the simulator (new fault or event, oracle, invariant), the
 6. **Erase-stale (requirement 4).** A replica that has pending erasures for a volume is *stale* for that volume; replica selection reads non-stale replicas first and stale ones only as a last resort (availability first, never excluded). The flag lives next to the replica state, not in it. Decided (D1): a catalogue column `erase_stale` on the replica row. There are no deployments, so it can go into `0001_initial.sql` (as the `shards_by_lease_node` index did) or a new `0002`. Recommendation: into `0001`, with the contract test.
 7. **Sim:** DELETE-name event, oracle (a name erased and not written since reads `404` once all replicas applied, in the window before either its latest or `404`, never an older version; invariant: no acknowledged version resurfaces after erasure applied), disk-offline-across-erase, kill between `AddErasures` and the apply. Negative tests for each new check.
 8. **Tests:** node tests for the verb, the worker, the open-volume seal, a half-applied erasure (one replica erased, the read still `404` or the latest, never older), rebuild applying the list; `volume` tests exist.
+
+**Implementation notes (8a, 2026-12-09).**
+
+- **Erase-stale is derived, not stored (deviation from D1, same intent).** `catalogue.Replica.ErasePending` is true while the disk has an unapplied erasure target for the volume (an `EXISTS` over `erasure_targets`; mem and SQL, contract test `ErasePendingFlag`). No column, no migration, nothing to drift. `lookupSealed` and the erase paths order replicas with pending ones last (`replicaOrder`).
+- **`erase` and `versions` replica verbs** (`node/erase.go`). `erase` takes (seq, check) pairs; the host finds the records through its own `.idx` (or a scan for an unsealed failed replica) and calls `volume.Erase` with `SkipName` (the list carries no names; header CRC, seq, check and length are still verified). `versions` returns the not yet erased records of a name by scanning the file. A replica host that still holds the volume open (it missed the seal) closes it first: every erasure is recorded for a sealed volume, so no owner appends again.
+- **Owner path.** `eraseView` (under the shard lock): uncertain shard (unknown volume) or a pending-seal volume holding the name gives `503`; an open volume holding the name is sealed first (D4). Per sealed volume the owner asks the index (`nameindex` lookup, hit or erased) and only then scans for all versions. `AddErasures`, refresh of the volume list, push to every non-lost replica, `MarkErasureApplied` for each that acknowledged.
+- **Pull path.** `erasePass` (every tick, `eraseBatch` 500 per disk) applies pending targets of the node's own disks for volumes the catalogue says are sealed.
+- **Read rule.** `nameindex.Lookup` returns `ErrErased` when the newest candidate is an erased record; `lookupSealed` turns it into "no such name" (404) without looking at older volumes. After an index rebuild the erased record has no name left to index, so the answer is `ErrNotFound` and an older, not yet erased version could show until the erase pass finishes (**known residual**, bounded by the pass). A fingerprint collision with another name's erased record gives the same 404 for a name that is absent in that volume (about 2^-64 per pair).
+- **PUT never dedups against an erase-pending copy** (approved 2026-12-09): the lookup marks such a result `stale` and `put` treats the latest version as unreadable (the degraded path: unconditional PUT stores a new version, conditional answers 503), so a write acknowledged right after a DELETE is not erased with the copy.
+- **Lenient erase for failed replicas.** Records that do not match a locator on a replica that failed are skipped (they may be unacknowledged tail records whose seq collides with the seal's on the other replicas).
+- **DELETE** is routed like a PUT (a write: an owner may be allocated); `410` for a deleted bucket, `404` for an unknown bucket, `202` otherwise, also for unknown names.
+
+**Open issues (8a).**
+
+- Unacknowledged records of a name on a failed replica, and an unacknowledged record of a name in the current open volume (not in its name map), are not found by an erasure. They are unreachable garbage until the replica is repaired or the bucket deleted. A scrub that zeroes the unacknowledged tail of failed replicas would close this.
+- D4: erasing a name that has a version in the open volume seals that volume early; frequent erasures mean many small volumes.
+- A target whose volume file is gone stays pending (gauge `erase_pending`, counter `erase_failures`); a disk with more than `eraseBatch` stuck targets would starve later ones.
+- The torn erase head (format-v1 §7): a replica with unapplied erasures may not scan up to its seal until the retry; the sim exempts exactly those replicas from the "ends in its seal" check (approved 2026-12-09) and checks them again at the settle.
 
 Not changed: on-disk format, HTTP API (`DELETE` was specified), the erasure semantics in design-notes §11 ("best effort, in place").
 

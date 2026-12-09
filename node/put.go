@@ -50,6 +50,13 @@ func (n *Node) put(ctx context.Context, b catalogue.Bucket, name string, r putRe
 		return false, err
 	}
 	f, uncertain, err := sh.lookup(ctx, name)
+	if err == nil && !uncertain && f.stale {
+		// The only copy we could read still has an erasure to apply: not a
+		// safe thing to dedup against (docs/tools.md §3). Treat the latest
+		// version as unreadable: the degraded path below.
+		f.release()
+		f, uncertain = nil, true
+	}
 	if uncertain {
 		n.cnt.uncertainWrites.Add(1)
 	}

@@ -155,8 +155,15 @@ func (n *Node) replicaOrder(v catalogue.Volume) []catalogue.Replica {
 }
 
 // versionsIn returns the locators of every live version of name in the sealed
-// volume v: nothing if the volume holds none. A volume no replica can answer
-// for is errLookupUncertain.
+// volume v: nothing if the volume holds none. A volume no ok replica can
+// answer for is errLookupUncertain.
+//
+// Only the committed records of ok replicas are covered. A replica that
+// failed may hold records the owner never acknowledged (cut off at the seal);
+// their seqs can collide with the seal record's on the other replicas, so the
+// erasure list cannot name them. They are garbage no read can reach; a repair
+// replaces the replica, and deleting the bucket removes the file
+// (docs/tools.md, open issues).
 func (n *Node) versionsIn(ctx context.Context, bucket string, v catalogue.Volume, name string) ([]catalogue.Locator, error) {
 	if v.RecordCount == 0 {
 		return nil, nil
@@ -244,9 +251,9 @@ func (n *Node) pushErasures(ctx context.Context, bucket string, vols []catalogue
 			}
 			var err error
 			if d := n.byID[rep.Disk]; d != nil {
-				err = n.applyErasures(d, bucket, uint64(v.ID), vl)
+				err = n.applyErasures(d, bucket, uint64(v.ID), vl, rep.State != catalogue.ReplicaOK)
 			} else if host, ok := n.diskHost(ctx, rep.Disk); ok && n.d.Transport != nil {
-				err = n.remoteErase(ctx, host, rep.Disk, bucket, uint64(v.ID), vl)
+				err = n.remoteErase(ctx, host, rep.Disk, bucket, uint64(v.ID), vl, rep.State != catalogue.ReplicaOK)
 			} else {
 				continue
 			}
@@ -265,10 +272,19 @@ func (n *Node) pushErasures(ctx context.Context, bucket string, vols []catalogue
 // through the volume's .idx and verified by header CRC, seq, check and length
 // (volume.Erase). Idempotent. An open (hosted) replica is refused: erasure is
 // for sealed volumes.
-func (n *Node) applyErasures(d *localDisk, bucket string, vol uint64, locs []catalogue.Locator) error {
-	if n.hosted.get(hostKey{d.id, vol}) != nil {
-		return errHostNoReplica
-	}
+//
+// lenient is for a replica that failed: it may be shorter than the others or
+// hold other records at a seq (unacknowledged ones, cut off at the seal), so a
+// record that does not match its locator is skipped instead of failing the
+// batch. Ok replicas must match.
+//
+// The caller says the volume is sealed in the catalogue (every erasure is
+// recorded for a sealed volume only). Then the owner can never append again,
+// so a replica this host still holds open (it missed the seal while it was
+// unreachable) is closed first: a fence, which the replica service may always
+// apply.
+func (n *Node) applyErasures(d *localDisk, bucket string, vol uint64, locs []catalogue.Locator, lenient bool) error {
+	n.hostClose(hostKey{d.id, vol})
 	idx, _, err := volume.EnsureIdx(d.fs, bucket, vol)
 	if errors.Is(err, volume.ErrNotSealed) {
 		// A replica that failed, or was left behind when the volume was
@@ -284,16 +300,34 @@ func (n *Node) applyErasures(d *localDisk, bucket string, vol uint64, locs []cat
 	for _, l := range locs {
 		e, ok := idx.Lookup(l.Seq)
 		if !ok {
+			if lenient {
+				continue
+			}
 			return fmt.Errorf("erase seq %d: %w", l.Seq, volume.ErrMismatch)
 		}
 		items = append(items, volume.EraseItem{Loc: volume.Locator{Seq: l.Seq, Check: l.Check, Off: e.Off, Len: e.Len}, SkipName: true})
+	}
+	if len(items) == 0 {
+		return nil
 	}
 	f, err := d.fs.OpenFile(volume.Path(bucket, vol), disk.Write)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return volume.Erase(f, items)
+	if !lenient {
+		return volume.Erase(f, items)
+	}
+	var first error
+	for _, it := range items {
+		// One at a time: a record that does not match is skipped, the rest
+		// of the batch still goes through.
+		if err := volume.Erase(f, []volume.EraseItem{it}); err != nil && !errors.Is(err, volume.ErrMismatch) {
+			first = err
+			break
+		}
+	}
+	return first
 }
 
 // scanIdx builds an in-memory seq index of a volume file by scanning it.
@@ -323,6 +357,7 @@ func (n *Node) erasePass(ctx context.Context) {
 	var pending int64
 	buckets := map[catalogue.VolumeID]string{}
 	for _, d := range n.disks {
+		lenient := map[catalogue.VolumeID]bool{}
 		locs, err := n.d.Catalogue.PendingErasures(ctx, d.id, eraseBatch)
 		if err != nil {
 			return
@@ -340,15 +375,23 @@ func (n *Node) erasePass(ctx context.Context) {
 			bucket, ok := buckets[vid]
 			if !ok {
 				v, err := n.d.Catalogue.GetVolume(ctx, vid)
-				if err != nil {
-					continue
+				if err != nil || v.State != catalogue.VolumeSealed {
+					continue // erase only volumes the owner has sealed
 				}
 				bucket = v.Bucket
 				buckets[vid] = bucket
 			}
+			if v, err := n.d.Catalogue.GetVolume(ctx, vid); err == nil {
+				for _, r := range v.Replicas {
+					if r.Disk == d.id {
+						lenient[vid] = r.State != catalogue.ReplicaOK
+					}
+				}
+			}
 			vl := byVol[vid]
-			if err := n.applyErasures(d, bucket, uint64(vid), vl); err != nil {
+			if err := n.applyErasures(d, bucket, uint64(vid), vl, lenient[vid]); err != nil {
 				n.cnt.eraseFailures.Add(1)
+				n.d.Logger.Warn("erase pass: erasure not applied", "volume", fmt.Sprintf("%016x", uint64(vid)), "err", err.Error())
 				continue
 			}
 			if err := n.d.Catalogue.MarkErasureApplied(ctx, d.id, vl); err == nil {
@@ -380,12 +423,12 @@ func (n *Node) hostVersions(d *localDisk, k hostKey, bucket string, body []byte)
 }
 
 // hostErase applies erasure-list entries to a replica (body: seq, check pairs).
-func (n *Node) hostErase(d *localDisk, k hostKey, bucket string, body []byte) error {
+func (n *Node) hostErase(d *localDisk, k hostKey, bucket string, body []byte, lenient bool) error {
 	locs, err := decodeSeqChecks(body, catalogue.VolumeID(k.vol))
 	if err != nil || len(locs) == 0 {
 		return errHostBadRequest
 	}
-	err = n.applyErasures(d, bucket, k.vol, locs)
+	err = n.applyErasures(d, bucket, k.vol, locs, lenient)
 	if errors.Is(err, disk.ErrNotExist) {
 		return errHostNoVolume
 	}
@@ -403,8 +446,12 @@ func (n *Node) remoteVersions(ctx context.Context, host catalogue.NodeID, id cat
 	return decodeSeqChecks(out, catalogue.VolumeID(vol))
 }
 
-func (n *Node) remoteErase(ctx context.Context, host catalogue.NodeID, id catalogue.DiskID, bucket string, vol uint64, locs []catalogue.Locator) error {
-	status, _, err := n.replicaCall(ctx, host, "erase", id, bucket, vol, nil, encodeSeqChecks(locs))
+func (n *Node) remoteErase(ctx context.Context, host catalogue.NodeID, id catalogue.DiskID, bucket string, vol uint64, locs []catalogue.Locator, lenient bool) error {
+	var hdr map[string]string
+	if lenient {
+		hdr = map[string]string{hdrLenient: "1"}
+	}
+	status, _, err := n.replicaCall(ctx, host, "erase", id, bucket, vol, hdr, encodeSeqChecks(locs))
 	if err != nil {
 		return err
 	}

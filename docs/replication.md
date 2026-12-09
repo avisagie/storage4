@@ -45,6 +45,8 @@ Paths under `/internal/replica/…` on the internal listener, authenticated by t
 | `seal` | mode `live` or `file`, at `(epoch, committed)` | `live`: a healthy writer exactly at `committed` seals itself; otherwise (or mode `file`) `volume.SealFile(path, committed, epoch, check)`; then build `.idx` and `.nidx` from the file; idempotent |
 | `close` | drop the writer | the owner abandons or closes the volume (best effort) |
 | `lookup` | sealed volume, by name | `Store.Lookup(bucket, volume, name)`; returns the locator or "not found"; the server has verified the name in the record |
+| `versions` | list a name's not yet erased records | scan of the replica file; answer (seq, check) pairs (milestone 8a, `docs/tools.md` §3) |
+| `erase` | apply erasure-list entries | body (seq, check) pairs; sealed (or failed) replicas only; the host closes a still-open hosted replica first; `X-S4-Lenient: 1` for a failed replica; idempotent |
 | `readhead` | read a record | returns the record's raw bytes at the locator, uninterpreted; the owner verifies them (§6) |
 | `stat` | committed length and sealed flag | for recovery decisions |
 

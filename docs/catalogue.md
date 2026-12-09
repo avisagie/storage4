@@ -43,6 +43,7 @@ Details settled while writing the contract suite (all enforced by `cattest`):
 - `FinishSeal` is a no-op when repeated with the same values, `ErrSealMismatch` with different ones, `ErrEpochMismatch` if another `BeginSeal` intervened.
 - `RenewShard` of an expired but untaken lease succeeds; of a superseded or cleared one, `ErrLeaseLost`.
 - `SetDiskState`: `gone` is terminal (`ErrDiskGone`). `Heartbeat` refuses unknown nodes (`ErrNodeNotFound`), a second live instance of a node ID (`ErrNodeIDInUse`) and disks not registered to that node.
+- `Replica.ErasePending` (milestone 8a): derived from unapplied erasure targets of the volume on that disk; set by `AddErasures`, cleared by `MarkErasureApplied`; reported by every volume read. Contract test `ErasePendingFlag`.
 - Ordering contracts: `ListShardVolumes` by volume number descending, `ListDiskVolumes` by volume ID, `Disks` by disk ID, erasure lists by (volume, seq).
 
 Errors: `ErrNotInitialised`, `ErrUnavailable`, `ErrInvalidArgument`, `ErrBucketNotFound`, `ErrBucketConflict`, `ErrBucketDeleted`, `ErrLeaseHeld` (as `*HeldError{Node, Expires}`), `ErrLeaseLost`, `ErrVolumeNotFound`, `ErrVolumeExists`, `ErrVolumeSealed`, `ErrVolumeNotSealed`, `ErrEpochMismatch`, `ErrSealMismatch`, `ErrReplicaNotFound`, `ErrErasureNotFound`, `ErrNodeNotFound`, `ErrNodeIDInUse`, `ErrNodeIDsExhausted`, `ErrUnknownDisk`, `ErrDiskConflict`, `ErrDiskUnavailable`, `ErrDiskGone`.

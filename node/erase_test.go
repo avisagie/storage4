@@ -150,11 +150,14 @@ func TestEraseInDeletedBucketIsGone(t *testing.T) {
 }
 
 // writeFault fails writes to volume files of one disk while armed.
-type writeFault struct{ on [3]atomic.Bool }
+type writeFault struct {
+	on   [3]atomic.Bool
+	only atomic.Pointer[string] // if set, only this volume file fails
+}
 
 func (f *writeFault) wrap(i int, m *disk.Mem) disk.FS {
 	return disk.NewFaulty(m, func() {}, func(op disk.Op) disk.Decision {
-		if op.Kind == disk.OpWrite && f.on[i].Load() && strings.HasSuffix(op.Path, ".vol") {
+		if o := f.only.Load(); op.Kind == disk.OpWrite && f.on[i].Load() && strings.HasSuffix(op.Path, ".vol") && (o == nil || strings.HasSuffix(op.Path, *o)) {
 			return disk.Decision{Err: disk.ErrIO}
 		}
 		return disk.Decision{}
@@ -314,5 +317,35 @@ func TestEraseAcrossNodesAndCatchUp(t *testing.T) {
 	}
 	if code, _ := c.do(0, "GET", "/b/bk/x", nil); code != 404 {
 		t.Fatalf("get after forwarded delete: %d", code)
+	}
+}
+
+// An identical PUT right after a DELETE must not dedup against a copy that is
+// about to be erased: it stores a new version (201), which survives the erase.
+func TestPutDoesNotDedupAgainstAnErasePendingCopy(t *testing.T) {
+	var wf writeFault
+	r := newRigWith(t, 3, Config{}, wf.wrap)
+	r.want(r.put("/b/a/x", []byte("v")), 201)
+	r.restart() // sealed
+	files, _ := r.fs[0].ReadDir("a")
+	for _, f := range files {
+		if strings.HasSuffix(f, ".vol") {
+			wf.only.Store(&f) // the sealed volume: new volumes can still be written
+		}
+	}
+	for i := range wf.on {
+		wf.on[i].Store(true) // no replica can apply the erasure yet
+	}
+	r.want(r.do("DELETE", "/b/a/x", nil), 202)
+	if got := liveRecords(t, r.disks(), "a", "x"); got != 3 {
+		t.Fatalf("nothing should be erased yet: %d", got)
+	}
+	r.want(r.put("/b/a/x", []byte("v")), 201) // not 200
+	for i := range wf.on {
+		wf.on[i].Store(false)
+	}
+	r.n.erasePass(context.Background())
+	if g := r.do("GET", "/b/a/x", nil); g.code != 200 || string(g.body) != "v" {
+		t.Fatalf("the rewritten version was lost: %d %q", g.code, g.body)
 	}
 }

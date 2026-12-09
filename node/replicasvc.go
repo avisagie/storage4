@@ -37,6 +37,7 @@ const (
 	hdrCommitted = "X-S4-Committed" // seal
 	hdrEpoch     = "X-S4-Epoch"     // seal
 	hdrCheck     = "X-S4-Check"     // seal, file mode
+	hdrLenient   = "X-S4-Lenient"   // erase: the replica failed; skip records that do not match
 )
 
 type hostKey struct {
@@ -194,7 +195,7 @@ func (n *Node) serveReplica(w http.ResponseWriter, r *http.Request) {
 	case verb == "versions" && r.Method == http.MethodPost:
 		out, err = n.hostVersions(d, k, bucket, body)
 	case verb == "erase" && r.Method == http.MethodPost:
-		err = n.hostErase(d, k, bucket, body)
+		err = n.hostErase(d, k, bucket, body, r.Header.Get(hdrLenient) == "1")
 	default:
 		err = &replicaError{http.StatusBadRequest, "unknown replica verb"}
 	}

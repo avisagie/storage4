@@ -263,7 +263,7 @@ type World struct {
 	counter int
 	bodies  map[sha][]byte
 
-	sealedHash map[string][32]byte // "vol/disk" -> sha of a sealed replica file
+	sealedHash map[string]sealedSnap // "vol/disk" -> what a sealed replica file looked like
 	sealedLen  map[catalogue.VolumeID]int64
 
 	logs          logSink
@@ -300,7 +300,7 @@ func New(cfg Config) (*World, error) {
 		model:         map[string]*nameModel{},
 		deleted:       map[string]deletion{},
 		bodies:        map[sha][]byte{},
-		sealedHash:    map[string][32]byte{},
+		sealedHash:    map[string]sealedSnap{},
 		sealedChecked: map[catalogue.VolumeID]int{},
 		placeChecked:  map[catalogue.VolumeID]bool{},
 		sealedLen:     map[catalogue.VolumeID]int64{}}

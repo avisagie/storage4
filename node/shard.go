@@ -751,6 +751,11 @@ type found struct {
 	release     func()
 	volumeNum   int64
 	fromOpenVol bool
+	// stale: served by a replica that still has erasures to apply. Fine for a
+	// read (last resort), but a write must not dedup against it: the version
+	// may be erased a moment later and the client's write would be lost
+	// (approved 2026-12-09).
+	stale bool
 }
 
 // lookup finds the latest version of name (docs/node.md §5): open, pending
@@ -942,7 +947,7 @@ func (sh *shard) lookupSealed(v catalogue.Volume, name string, excl exclusions) 
 			if err != nil {
 				continue
 			}
-			return &found{disk: d.id, vol: v.ID, head: hit.Head, release: hit.Release, volumeNum: v.VolumeNumber}, false, nil
+			return &found{disk: d.id, vol: v.ID, head: hit.Head, release: hit.Release, volumeNum: v.VolumeNumber, stale: rep.ErasePending}, false, nil
 		}
 		if n.d.Transport == nil {
 			continue
@@ -971,7 +976,7 @@ func (sh *shard) lookupSealed(v catalogue.Volume, name string, excl exclusions) 
 		if err != nil {
 			continue
 		}
-		return &found{disk: rep.Disk, vol: v.ID, head: h, release: release, volumeNum: v.VolumeNumber}, false, nil
+		return &found{disk: rep.Disk, vol: v.ID, head: h, release: release, volumeNum: v.VolumeNumber, stale: rep.ErasePending}, false, nil
 	}
 	if sawExcluded {
 		return nil, false, errNoIntactReplica

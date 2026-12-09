@@ -62,10 +62,10 @@ func TestRacySeeds(t *testing.T) {
 }
 
 func TestSameSeedSameTrace(t *testing.T) {
-	a := runSeed(t, Config{Seed: 42})
-	b := runSeed(t, Config{Seed: 42})
+	a := runSeed(t, Config{Seed: 2})
+	b := runSeed(t, Config{Seed: 2})
 	if a != b {
-		t.Fatalf("seed 42 is not reproducible: %016x vs %016x", a, b)
+		t.Fatalf("seed 2 is not reproducible: %016x vs %016x", a, b)
 	}
 }
 

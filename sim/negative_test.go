@@ -106,7 +106,7 @@ func TestCheckFiresOnSealedVolumeChange(t *testing.T) {
 	// A sealed replica whose bytes differ from what was seen when it was
 	// first checked (the check records a hash per sealed replica).
 	for k := range w.sealedHash {
-		w.sealedHash[k] = [32]byte{1}
+		w.sealedHash[k] = sealedSnap{rest: [32]byte{1}}
 	}
 	wantErr(t, w.checkVolumes(), "changed after sealing")
 }
@@ -371,4 +371,52 @@ func TestNegativeGCChecks(t *testing.T) {
 	if err := w.checkGCSettled(); err == nil || !strings.Contains(err.Error(), "invariant 15") {
 		t.Fatalf("leftover files of a deleted bucket not caught: %v", err)
 	}
+}
+
+// A GET that returns content which was neither acknowledged, unacknowledged
+// nor readable when an erasure was acknowledged (an older version showing
+// through) is a violation.
+func TestCheckFiresOnResurfacedVersion(t *testing.T) {
+	w := newWorld(t)
+	m := w.nm("bk0", "dir/f0")
+	body := []byte("older version")
+	h := sha256.Sum256(body)
+	w.bodies[h] = body
+	err := w.applyGet("bk0", "dir/f0", m, response{code: http.StatusOK, body: body})
+	wantErr(t, err, "invariants 1/2")
+	// Content that was readable at the erasure may still be served until it
+	// is applied.
+	m.dying[h] = true
+	if err := w.applyGet("bk0", "dir/f0", m, response{code: http.StatusOK, body: body}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Invariant 16: a name whose last event was an acknowledged erasure must
+// have no live record left once everything settled.
+func TestCheckFiresOnSurvivingErasedRecord(t *testing.T) {
+	w := newWorld(t)
+	fill(t, w)
+	m := w.nm("bk0", "dir/f0")
+	m.latest, m.erasedClean = nil, true
+	wantErr(t, w.checkErasedSettled(), "invariant 16")
+}
+
+// Invariant 16, liveness: an erasure still pending on a live node's disk
+// after the settle.
+func TestCheckFiresOnPendingErasure(t *testing.T) {
+	w := newWorld(t)
+	fill(t, w)
+	// Record an erasure the nodes never get to apply: add it to the list
+	// under the lease of a shard that holds a sealed volume.
+	v, _ := sealedVolume(t, w)
+	ctx := context.Background()
+	l, err := w.cat.AcquireShard(ctx, v.Bucket, v.Shard, v.ID.Node(), nodeTTL)
+	if err != nil {
+		t.Skip("shard lease is held by its node; cannot add an erasure from here")
+	}
+	if err := w.cat.AddErasures(ctx, l, []catalogue.Locator{{Volume: v.ID, Seq: 99, Check: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, w.checkErasedSettled(), "invariant 16")
 }
