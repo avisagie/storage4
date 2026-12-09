@@ -464,6 +464,9 @@ func TestFailedTakeoverRecoveryIsRetriedByTick(t *testing.T) {
 	_ = c.nodes[o].Stop(context.Background())
 	c.nodes[o] = nil
 	c.clk.Advance(31 * time.Second)
+	// The jump fires the loops' timers; a tick that runs late would release
+	// the idle shard between the read and the lease-holder check below.
+	eventually(t, "the maintenance loops to wait again", func() bool { return c.clk.Waiters() >= 2 })
 
 	fc.failBegin.Store(true) // the takeover cannot seal now
 	if code, _ := c.do(other, "GET", "/b/bk/dir/a", nil); code != 503 {

@@ -527,6 +527,17 @@ func (w *World) checkDeleted() error {
 // was. (The existing volume checks see a live bucket's files vanish.)
 func (w *World) checkGC() error {
 	ctx := context.Background()
+	// The read-only report (docs/reconcile.md §3 C) finds no volume file the
+	// catalogue does not know: an owner registers a volume before its
+	// replicas are created, and nothing in the sim plants one.
+	for _, sn := range w.nodes {
+		if sn.n == nil {
+			continue
+		}
+		if g := sn.n.Metrics().Snapshot().Gauges["unknown_volumes"]; g != 0 {
+			return fmt.Errorf("reconcile report: %s found %d volume files unknown to the catalogue", sn.name, g)
+		}
+	}
 	for id, m := range w.diskMem {
 		ents, err := m.ReadDir(".trash")
 		if err == nil {

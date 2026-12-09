@@ -1,6 +1,6 @@
 # Reconcile and GC (`node/`, `sim/`), milestone 7e
 
-Status: **steps 0–3 implemented 2026-12-09** (FS directory rename, sim, takeover sweep, GC with the human's go-ahead on the gated part); step 4 (the read-only report) remains. Review answers in section 8. Human gate was **GC deletion** (CLAUDE.md: "GC deletes only volumes of buckets recorded as deleted").
+Status: **implemented 2026-12-09** (steps 0–4: FS directory rename, sim, takeover sweep, GC with the human's go-ahead on the gated part, read-only report). Review answers in section 8. Human gate was **GC deletion** (CLAUDE.md: "GC deletes only volumes of buckets recorded as deleted").
 
 ## 1. Invariants touched
 
@@ -64,6 +64,8 @@ At start and with each GC pass, per local disk, compare the files with `ListDisk
 - **unknown**: a `.vol` file of a live bucket that the catalogue has no volume for, or for which this disk is not a replica (leftover of a failed create): counted (`unknown_volumes`), alarm `unknown-volumes` (Warning, count only); never moved or deleted. Input for `scan rebuild` (8).
 - **stray**: replica `failed` or `lost` here and the file still present: counted only (`stray_replicas`).
 - **Replicas the catalogue lists as `ok` whose file is missing are not examined in 7e.** Finding and handling them is the repair step (8); today they are found when a read or a recovery meets them.
+
+**Where the report goes, how an admin sees it (implemented 2026-12-09, `node/report.go`):** it is the node's alarms and metrics, nothing else, because the node is embedded and the host decides how to show them (design-notes §15). `unknown_volumes` and `stray_replicas` are gauges in `Metrics().Snapshot()`, from the last pass; the `unknown-volumes` alarm (Warning, counts only) is raised when any directory or volume file is unknown and cleared when none is. For the detail the node logs one Warn line per unknown file (bucket and volume ID, at most 20 per disk and pass; never names or metadata). The directory is read before the catalogue, so a volume being created is never reported. Today `cmd/store` is empty wiring, so only the log is visible in a deployment; the status endpoint (milestone 9, with `cmd/store`) is where these gauges and alarms become visible, and `admin` / `scan` (milestone 8) are what act on them (`scan rebuild` for unknown files, repair for strays). The report runs also with `GCDisabled`.
 
 Metrics: gauges `unknown_volumes`, `unknown_buckets`, `stray_replicas`, `trash_entries`, `trash_bytes` (best effort, per pass); counters `gc_buckets_trashed`, `gc_entries_purged`, `gc_bytes_freed`. No names, metadata or bucket names in alarms or metrics.
 

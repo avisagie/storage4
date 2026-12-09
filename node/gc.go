@@ -45,11 +45,11 @@ type gcState struct {
 
 // gcGauges are the last pass's counts, read by Metrics.
 type gcGauges struct {
-	unknownBuckets, trashEntries, trashBytes, restored atomic.Int64
+	unknownBuckets, trashEntries, trashBytes, restored, unknownVolumes, strayReplicas atomic.Int64
 }
 
 func (n *Node) gcPass(ctx context.Context) {
-	if n.cfg.GCDisabled || n.leaving.Load() || ctx.Err() != nil {
+	if n.leaving.Load() || ctx.Err() != nil {
 		return
 	}
 	now := n.d.Clock.Now()
@@ -71,7 +71,7 @@ func (n *Node) gcPass(ctx context.Context) {
 		n.gc.stuck = map[string]int{}
 	}
 	failed := map[string]bool{}
-	var unknown, entries, bytes, restored int64
+	var unknown, entries, bytes, restored, unknownVols, strays int64
 	for _, d := range n.disks {
 		d.mu.Lock()
 		st := d.state
@@ -79,10 +79,15 @@ func (n *Node) gcPass(ctx context.Context) {
 		if st != catalogue.DiskActive && st != catalogue.DiskReadOnly {
 			continue // gone, or not yet known
 		}
-		u := n.gcTrashDisk(d, state, now, failed)
-		unknown += u
-		e, b, r := n.gcPurgeDisk(d, state, now, &budget, failed)
-		entries, bytes, restored = entries+e, bytes+b, restored+r
+		if !n.cfg.GCDisabled {
+			u := n.gcTrashDisk(d, state, now, failed)
+			unknown += u
+			e, b, r := n.gcPurgeDisk(d, state, now, &budget, failed)
+			entries, bytes, restored = entries+e, bytes+b, restored+r
+		}
+		// The report is read-only, so it runs also with GC switched off.
+		u, s := n.reportDisk(ctx, d, state)
+		unknownVols, strays = unknownVols+u, strays+s
 	}
 	for k := range n.gc.stuck {
 		if !failed[k] {
@@ -100,7 +105,9 @@ func (n *Node) gcPass(ctx context.Context) {
 	n.gcStat.trashEntries.Store(entries)
 	n.gcStat.trashBytes.Store(bytes)
 	n.gcStat.restored.Store(restored)
-	n.gcAlarm(AlarmUnknownVolumes, unknown > 0, "directories on a disk that the catalogue does not know")
+	n.gcStat.unknownVolumes.Store(unknownVols)
+	n.gcStat.strayReplicas.Store(strays)
+	n.gcAlarm(AlarmUnknownVolumes, unknown+unknownVols > 0, "directories or volume files on a disk that the catalogue does not know")
 	n.gcAlarm(AlarmTrashRestored, restored > 0, "trash entries of buckets that are no longer deleted")
 	n.gcAlarm(AlarmGCStuck, stuck, "files of a deleted bucket cannot be moved or purged")
 	if budget <= 0 {

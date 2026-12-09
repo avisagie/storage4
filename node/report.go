@@ -1,0 +1,91 @@
+package node
+
+import (
+	"context"
+	"strconv"
+	"strings"
+
+	"storage4/catalogue"
+	"storage4/names"
+)
+
+// reportLogMax caps the findings logged per disk and pass.
+const reportLogMax = 20
+
+// reportDisk is the read-only reconcile report for one disk (docs/reconcile.md
+// §3 C): it compares the volume files of the live buckets with the
+// catalogue's volumes that have a replica on the disk. It changes nothing.
+//
+//	unknown  a .vol file the catalogue has no volume for, or whose volume has
+//	         no replica on this disk (a leftover; input for `scan rebuild`)
+//	stray    a .vol file whose replica the catalogue calls failed or lost
+//
+// Replicas the catalogue lists as ok whose file is missing are not examined
+// here; the repair step finds them (milestone 8).
+//
+// The directory is read before the catalogue: an owner registers a volume
+// before its replicas are created, so a file seen first has its row in the
+// listing taken after it, and a volume being created is never reported.
+// Deleted buckets are GC's, unknown directories are counted by GC.
+func (n *Node) reportDisk(ctx context.Context, d *localDisk, state map[string]catalogue.BucketState) (unknown, stray int64) {
+	root, err := d.fs.ReadDir(".")
+	if err != nil {
+		return 0, 0
+	}
+	type file struct {
+		bucket string
+		id     uint64
+	}
+	var files []file
+	for _, name := range root {
+		if st, known := state[name]; !known || st == catalogue.BucketDeleted || names.ValidateBucket(name) != nil {
+			continue
+		}
+		ents, err := d.fs.ReadDir(name)
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			hex, ok := strings.CutSuffix(e, ".vol")
+			if !ok || len(hex) != 16 {
+				continue
+			}
+			id, err := strconv.ParseUint(hex, 16, 64)
+			if err != nil {
+				continue
+			}
+			files = append(files, file{name, id})
+		}
+	}
+	vols, err := n.d.Catalogue.ListDiskVolumes(ctx, d.id)
+	if err != nil {
+		return 0, 0
+	}
+	type key struct {
+		bucket string
+		id     uint64
+	}
+	rep := make(map[key]catalogue.ReplicaState, len(vols))
+	for _, v := range vols {
+		for _, r := range v.Replicas {
+			if r.Disk == d.id {
+				rep[key{v.Bucket, uint64(v.ID)}] = r.State
+			}
+		}
+	}
+	logged := 0
+	for _, f := range files {
+		st, ok := rep[key(f)]
+		switch {
+		case !ok:
+			unknown++
+			if logged < reportLogMax {
+				logged++
+				n.d.Logger.Warn("reconcile: volume file unknown to the catalogue", "bucket", f.bucket, "volume", strconv.FormatUint(f.id, 16))
+			}
+		case st == catalogue.ReplicaFailed || st == catalogue.ReplicaLost:
+			stray++
+		}
+	}
+	return unknown, stray
+}

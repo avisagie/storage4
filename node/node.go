@@ -583,6 +583,8 @@ func (m nodeMetrics) Snapshot() Snapshot {
 			"trash_entries":   n.gcStat.trashEntries.Load(),
 			"trash_bytes":     n.gcStat.trashBytes.Load(),
 			"trash_restored":  n.gcStat.restored.Load(),
+			"unknown_volumes": n.gcStat.unknownVolumes.Load(),
+			"stray_replicas":  n.gcStat.strayReplicas.Load(),
 		},
 	}
 }

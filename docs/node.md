@@ -138,7 +138,7 @@ Rules for milestone 8 to keep:
 
 ## 10. Alarms and metrics
 
-Alarms (idempotent per ID, no names): `catalogue-unavailable`, `replica-unavailable`, `disk-excluded`, `shard-lease-lost`, `index-rebuilt`, `memory-budget-exhausted`, `seal-pending`. Only `catalogue-unavailable`, `memory-budget-exhausted` and `seal-pending` are cleared by the node today; the others stay raised until the operator acts or the node restarts. Retrofit (clear points, split IDs, events, rate-based severity) is an open issue in `mvp-plan.md`. Metrics: counters (puts stored, deduplicated, rejected, gets, bytes in/out, seals, fsync count and nanoseconds, index rebuilds) and gauges (open and sealed volumes, buffered bytes vs budget, index handles, leases held, pending seals), with `Snapshot()`. The catalogue calls a heartbeat per TTL/3 from the same loop as lease renewal.
+Alarms (idempotent per ID, no names): `catalogue-unavailable`, `replica-unavailable`, `disk-excluded`, `shard-lease-lost`, `index-rebuilt`, `memory-budget-exhausted`, `seal-pending`, and from 7e `unknown-volumes`, `trash-restored`, `gc-stuck` (cleared when their condition ends). Only `catalogue-unavailable`, `memory-budget-exhausted` and `seal-pending` are cleared by the node today; the others stay raised until the operator acts or the node restarts. Retrofit (clear points, split IDs, events, rate-based severity) is an open issue in `mvp-plan.md`. Metrics: counters (puts stored, deduplicated, rejected, gets, bytes in/out, seals, fsync count and nanoseconds, index rebuilds) and gauges (open and sealed volumes, buffered bytes vs budget, index handles, leases held, pending seals), with `Snapshot()`. The catalogue calls a heartbeat per TTL/3 from the same loop as lease renewal.
 
 ## 11. Goroutines (all joined in `Stop`)
 
@@ -219,3 +219,7 @@ Every `GCEvery` (default 10 min, once at the first tick) the maintenance loop re
 2. A trash entry older than `TrashRetention` (default 24 h) is removed, but only if the catalogue still says `deleted`; an entry whose bucket is live or unknown stays (`trash_restored`, alarm `trash-restored`), as does a name that does not parse. At most 200 files go per tick; a failing move or purge raises `gc-stuck` after three passes.
 
 Config `GCEvery`, `TrashRetention` (negative: purge at the next pass), `GCDisabled`. Metrics: counters `gc_buckets_trashed`, `gc_entries_purged`, `gc_bytes_freed`; gauges `unknown_buckets`, `trash_entries`, `trash_bytes`, `trash_restored`.
+
+## Reconcile report (7e)
+
+With each GC pass (also with `GCDisabled`) every local disk's volume files of the live buckets are compared with `ListDiskVolumes`: a `.vol` file the catalogue has no volume or no replica-on-this-disk for is *unknown* (gauge `unknown_volumes`, alarm `unknown-volumes`, one log line per file, capped), one whose replica is `failed` or `lost` is a *stray* (gauge `stray_replicas`). Nothing is moved or deleted; missing replicas are left to repair (milestone 8). The alarms `unknown-volumes`, `trash-restored` and `gc-stuck` join the list in section 10.
