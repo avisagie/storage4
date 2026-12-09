@@ -14,7 +14,7 @@ Status: **design reviewed, decisions D1-D5 made (2026-12-09).** 8a (name erasure
 |---|---|---|
 | 8a | Name erasure: owner path, replica `erase` verb, erase worker, lookup rule, erase-stale | **Erasure** |
 | 8b | `scan verify` / `scan rebuild` (a tool over `disk.FS` and the catalogue) | rebuild writes the catalogue: review |
-| 8c | Repair: re-replicate a volume to a new disk (`AddReplica`), find missing and stale replicas | — |
+| 8c | Repair: re-replicate a sealed volume to a healthy disk by a node-to-node pull (§5), find missing and stale replicas | catalogue `Repairs`, `readfile` verb: review |
 | 8d | `admin` commands | delete bucket and erase confirmed by the operator |
 
 Each step starts with the simulator (new fault or event, oracle, invariant), then the code, then `make check`, the 4000-seed plain and racy sweeps, `mvp-plan.md`, a commit.
@@ -56,12 +56,59 @@ Not changed: on-disk format, HTTP API (`DELETE` was specified), the erasure sema
 
 `scan rebuild` (after `store db init --cluster-id` on an empty database, design-notes §13, or per volume): dedupe volumes by ID preferring a valid seal and the highest epoch, refuse buckets on the deletion list unless restored, **re-apply the erasure list first**, insert buckets, shards, volume numbers and replica locations from the volume headers, rewrite index files. It writes the catalogue, so it needs an `--apply` flag; the default is a dry run. **Decision needed (D2):** is the first version limited to *index* rebuild and verify (no catalogue insertion), with catalogue reconstruction a later step? Recommendation: yes, split: 8b = verify + index rebuild; catalogue reconstruction after review, because it writes the source of truth.
 
-## 5. 8c Repair
+## 5. 8c Repair (design revised 2026-12-09, not implemented)
 
-- **Re-replication:** copy a sealed volume's `.vol` from a good replica to a new active disk (not a node that already has a replica), verify the seal and the CRCs, then `AddReplica` (it records pending erasures for the new replica). Copy source: a non-stale replica. Replicas in state `failed` or `lost` and *missing* `ok` files (found by `scan verify`) are the inputs.
-- **Trigger:** an `admin repair` command first (no coordinator in the MVP, design-notes §9: coordinator post-MVP). Not automatic in 8.
-- **Open volumes** are never repaired (seal on failure, never repair: CLAUDE.md invariant).
-- Sim event: a disk loses a volume file; repair restores three replicas; reads stay correct throughout.
+One path only: **node to node, pulled by the target.** There is no special case for replicas that happen to be local, and no tool that copies between disks it can reach (that was option A, dropped). The replacement goes to a healthy disk, possibly on another host; the broken replica is never repaired in place on a disk that cannot be trusted.
+
+### 5.1 Inputs
+
+A sealed volume needs repair when the catalogue lists fewer than three `ok` replicas, or an `ok` replica is known to be bad. Sources of that knowledge: replicas in state `failed` or `lost` (seal on failure, disk gone), and findings of `scan.Verify` (`missing-file`, `replica-differ`, `bad-header`, `not-sealed`, `seal-mismatch`, `tail` on a sealed volume). Open and sealing volumes are never repaired (CLAUDE.md: seal on failure, never repair).
+
+### 5.2 Catalogue: durable repair targets
+
+New table `repair_targets (volume_id, disk_id, created_ms, PRIMARY KEY (volume_id, disk_id))` in `0001_initial.sql` (no deployments, so no new migration), and a new interface `Repairs`, like the erasure list:
+
+- `AddRepairTarget(ctx, volume, disk)`: the volume must be sealed (`ErrVolumeNotSealed`), the disk active (`ErrDiskNotActive`), and must not already hold an `ok` replica of it. Idempotent. A `lost` or `failed` row of the same disk is allowed (see 5.5).
+- `PendingRepairs(ctx, disk)`: the targets the node owning the disk must work on, with the volume's bucket, shard, volume number, committed length and record count.
+- `CancelRepairTarget(ctx, volume, disk)`: operator or planner withdraws it.
+- Completion is `AddReplica` (exists): in one transaction it records the replica as `ok`, records pending erasure targets for every erasure of the volume (covering erasures recorded while the copy ran) and deletes the repair target. A volume whose bucket is deleted, or that has no good source, leaves the target pending and harmless.
+
+Contract test `RepairTargets` runs on mem, SQLite and PostgreSQL.
+
+### 5.3 Planner (library, `admin/`, no network)
+
+Reads the catalogue only (plus an optional `scan.Report`): for every sealed volume that needs repair it (a) sets the broken replicas to `lost` (`SetReplicaState`, not lease-gated), (b) chooses a target disk and records it with `AddRepairTarget`. Target choice: active disk with free capacity, no replica row of the volume in state `ok`, preferring a node that holds no replica of the volume, then fewest open volumes and least used space (the placement rule of the node, reused). Dry run by default; `--apply` writes. One repair target per missing replica; never more targets than needed to reach three.
+
+### 5.4 Worker (the target node's tick, pull, like the erase pass)
+
+For each pending repair target on a disk of this node, at most N at a time (default 1, a disk-bandwidth budget):
+
+1. **Preconditions.** The disk is active and has the free space (committed length plus a margin); otherwise skip, the target stays recorded. The bucket is not deleted. The volume is still sealed and still needs the replica.
+2. **Source.** An `ok` replica, on a live disk, not erase-pending (a copy of a replica that has not applied erasures would restore erased data to an `ok` replica; `AddReplica` would then record the pending erasures, but we avoid creating the work). Order: the usual replica order, then retry on the next source on failure.
+3. **Transfer.** New internal replica verb `readfile` on the source node: `{disk, bucket, volume, off, len}` returns bytes (chunks up to 4 MiB). The source serves only a file it knows is sealed (not a hosted open writer) and never a path outside the volume layout. The target writes to a temporary name in the bucket directory (`<id>.vol.repair`), fsyncs.
+4. **Verification, before the file gets its name.** Full `volume.Scan`: header names this volume, bucket, shard and number as the catalogue says; the prefix ends in a seal whose committed length and record count equal the catalogue's; every CRC valid; file size equals the end of the seal. Any failure: delete the temporary file, try the next source, count a metric, raise an alarm after repeated failure.
+5. **Publish.** Rename to `<id>.vol`, `SyncDir`, build `.idx` and `.nidx` (`volume.RebuildIdx`, `nameindex.Store.Rebuild`), then `AddReplica`. Crash anywhere before `AddReplica` leaves at worst a complete file the catalogue does not list (the 7e `unknown-volume` finding) or a temporary file; the next attempt starts over and overwrites. Crash after the rename is the same: the volume file is idempotently re-verified, not trusted.
+6. **Erasures during and after.** The source may be erased while the copy streams: the target's CRC check fails (record changed under the read), the copy is retried. Erasures recorded before `AddReplica` become pending targets of the new replica, and the target's own erase pass applies them. An erase-pending replica is last in read order until then (`ErasePending`).
+
+Repair never writes to, closes or fences the source replica and never touches open volumes. It needs no lease and no epoch: the volume is sealed, its content immutable except for erasure.
+
+### 5.5 What the catalogue contract must allow (to confirm in the implementation)
+
+`AddReplica` onto a disk that already has a `lost` or `failed` row of the same volume sets the row to `ok` instead of failing, so a healthy disk that lost one file can be refilled. If the disk itself is bad, the planner picks another disk. I will check the existing `AddReplica` and `SetReplicaState` code and contract tests; changing `AddReplica` semantics for an existing row is a catalogue change and goes to review.
+
+### 5.6 Sim
+
+New event `DISK LOSS`: a volume file of a sealed volume vanishes from one disk (and its index files), with the node up. New step `REPAIR`: run the planner, then let ticks run. Checks: (a) at the settle, every sealed volume of a live bucket has three `ok` replicas on distinct disks whose files `scan.Verify` finds intact (extends `checkScan`: no `missing-file`, no `replica-differ`); (b) reads of acknowledged names stay correct while repair is in flight (existing oracle); (c) a repaired replica never serves an erased record after the settle (invariant 16 covers it, because `AddReplica` records the targets); (d) no repair target stays pending for a sealed, undeleted volume with a good source. Faults also on the repair path: network faults on `readfile` (existing transport faults), disk faults on the target's temporary file (existing fault FS), a node killed mid-copy.
+
+### 5.7 Out of scope
+
+Automatic detection and scheduling (a coordinator is post-MVP, design-notes §9); repair of open volumes; bandwidth shaping beyond the per-node concurrency limit; moving a volume off a healthy disk (rebalancing); repair after a lost *catalogue* (that is D2's later step).
+
+### 5.8 Gates and open questions
+
+- **Review needed before code:** the new `Repairs` interface and table (catalogue contract), the `readfile` internal verb, and 5.5 if `AddReplica` has to change. None touches lease, handover, epoch, seal, version-ordering, dedup or GC-deletion logic, nor a Permanent item (the on-disk volume format is read, never written differently; the HTTP API of clients is unchanged; the internal verb is not part of it).
+- **Q1:** is one concurrent repair per node a good default?
+- **Q2:** should the planner also repair a replica that `Verify` calls bad but the catalogue calls `ok` (it must set it `lost` first), or only replicas the catalogue already calls `failed`/`lost`? Proposal: both, but only with `--apply`, because setting `lost` stops reads from it.
 
 ## 6. 8d admin
 
