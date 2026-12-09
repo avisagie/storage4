@@ -232,7 +232,7 @@ func TestFingerprintCollisions(t *testing.T) {
 	}
 }
 
-func TestErasedRecordIsSkipped(t *testing.T) {
+func TestErasedRecordIsReported(t *testing.T) {
 	fsys := disk.NewMem(disk.MemOptions{})
 	locs, om := mkVolume(t, fsys, vid, "a", "b")
 	s := newStore(fsys, &fakeClock{}, 8, nil)
@@ -244,7 +244,7 @@ func TestErasedRecordIsSkipped(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	if _, _, err := lookupPayload(t, s, vid, "b"); !errors.Is(err, ErrNotFound) {
+	if _, _, err := lookupPayload(t, s, vid, "b"); !errors.Is(err, ErrErased) {
 		t.Fatalf("erased: %v", err)
 	}
 	if _, _, err := lookupPayload(t, s, vid, "a"); err != nil {
@@ -253,6 +253,9 @@ func TestErasedRecordIsSkipped(t *testing.T) {
 	// A rebuild omits the erased record.
 	if err := s.Rebuild(bkt, vid); err != nil {
 		t.Fatal(err)
+	}
+	if _, _, err := lookupPayload(t, s, vid, "b"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("erased after rebuild: %v", err)
 	}
 	b, _ := disk.ReadFile(fsys, volume.NidxPath(bkt, vid))
 	tab, err := DecodeTable(b, vid)
@@ -523,5 +526,25 @@ func TestCrashSweepWrite(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Two versions of a name in one volume, the newer erased and the older not
+// (a half-applied erasure): the lookup reports erased and never returns the
+// older version.
+func TestNewestErasedDoesNotFallThroughToOlderVersion(t *testing.T) {
+	fsys := disk.NewMem(disk.MemOptions{})
+	locs, _ := mkVolume(t, fsys, vid, "a", "a")
+	s := newStore(fsys, &fakeClock{}, 8, nil)
+	if err := s.Rebuild(bkt, vid); err != nil { // a full index lists both versions
+		t.Fatal(err)
+	}
+	f, _ := fsys.OpenFile(volume.Path(bkt, vid), disk.Write)
+	if err := volume.Erase(f, []volume.EraseItem{{Loc: locs[1], Name: "a"}}); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, _, err := lookupPayload(t, s, vid, "a"); !errors.Is(err, ErrErased) {
+		t.Fatalf("newest erased, older live: %v", err)
 	}
 }

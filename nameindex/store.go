@@ -13,6 +13,13 @@ import (
 // ErrNotFound means the volume holds no (non-erased) record for the name.
 var ErrNotFound = errors.New("nameindex: not found")
 
+// ErrErased means the newest record the index lists for the name's
+// fingerprint is erased. The name was zeroed with the record, so the index
+// cannot tell the name's own erased version from another name's with the same
+// fingerprint (about 2^-64 per pair); the caller treats the name as erased
+// and does not fall through to an older version (docs/tools.md §3.4).
+var ErrErased = errors.New("nameindex: record erased")
+
 // Options configure a Store. Zero values get defaults.
 type Options struct {
 	MaxHandles  int           // open files kept (index and volume files); default 64
@@ -78,8 +85,11 @@ func (h *Hit) Release() {
 // Lookup finds the latest version of name in the sealed volume volumeId of bucket.
 // It returns ErrNotFound if the volume has none. An unusable or stale index
 // is rebuilt from the volume once, then the lookup is retried; the caller
-// never sees that except as latency. Erased records are skipped (the erasure
-// list is the node's concern).
+// never sees that except as latency. Candidates are tried newest first: a
+// verified record wins, a collision (another name) is skipped, and an erased
+// record ends the search with ErrErased, so a half-applied erasure never lets
+// an older version show through. After a rebuild an erased record is gone
+// from the index (it has no name left), and the answer is ErrNotFound.
 func (s *Store) Lookup(bucket string, volumeId uint64, name string) (*Hit, error) {
 	rebuilt := false
 	for {
@@ -133,8 +143,11 @@ func (s *Store) lookup(bucket string, volumeId uint64, name string) (*Hit, error
 		switch {
 		case err == nil:
 			return &Hit{Head: head, Loc: head.Locator(), s: s, h: vh}, nil
-		case errors.Is(err, volume.ErrNameMismatch), errors.Is(err, volume.ErrErased):
-			continue // fingerprint collision, or erased: not an answer
+		case errors.Is(err, volume.ErrErased):
+			s.pool.release(vh)
+			return nil, ErrErased
+		case errors.Is(err, volume.ErrNameMismatch):
+			continue // fingerprint collision: not an answer
 		default:
 			s.pool.release(vh)
 			return nil, err

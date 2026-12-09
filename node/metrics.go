@@ -27,6 +27,7 @@ type counters struct {
 	leaseExpiredAcks                                            atomic.Uint64 // batches not acknowledged because the lease ran out (docs/handover.md §5)
 	forwardExpired                                              atomic.Uint64 // forwarded requests refused because their deadline passed
 	volumesFenced                                               atomic.Uint64 // other nodes' volumes fenced by a takeover (docs/handover.md §4)
+	erasuresRecorded, erasuresApplied, eraseFailures            atomic.Uint64 // docs/tools.md §3
 }
 
 func (c *counters) snapshot() map[string]uint64 {
@@ -55,5 +56,8 @@ func (c *counters) snapshot() map[string]uint64 {
 		"lease_expired_acks": c.leaseExpiredAcks.Load(),
 		"forward_expired":    c.forwardExpired.Load(),
 		"volumes_fenced":     c.volumesFenced.Load(),
+		"erasures_recorded":  c.erasuresRecorded.Load(),
+		"erasures_applied":   c.erasuresApplied.Load(),
+		"erase_failures":     c.eraseFailures.Load(),
 	}
 }

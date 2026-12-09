@@ -12,6 +12,11 @@ import (
 type EraseItem struct {
 	Loc  Locator
 	Name string
+	// SkipName: do not compare the name. For callers whose locator comes from
+	// the catalogue's erasure list (volume, seq, check), which is the
+	// authority and carries no name. The header CRC, seq, check and length are
+	// still verified.
+	SkipName bool
 }
 
 // Erase erases records in place (format-v1 §7), one fsync for the whole
@@ -64,7 +69,7 @@ func eraseOne(f disk.File, it EraseItem, zeros []byte) error {
 		return fmt.Errorf("volume erase @%d: %w", loc.Off, err)
 	}
 	if r, _, _, err := format.DecodeHead(head, 0); err == nil && r.Type == format.TypeFile {
-		if !bytes.Equal(r.Name, []byte(it.Name)) {
+		if !it.SkipName && !bytes.Equal(r.Name, []byte(it.Name)) {
 			return fmt.Errorf("volume erase @%d: name: %w", loc.Off, ErrMismatch)
 		}
 	}

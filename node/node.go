@@ -114,11 +114,14 @@ type Node struct {
 	// may still be ours. A heartbeat extends every lease of the node, so such
 	// a row would never expire: tick keeps releasing it until the catalogue
 	// says it is gone (docs/handover.md §7).
-	lastSweep  time.Time // tick only
-	gc         gcState   // tick only, except gcStat
-	gcStat     gcGauges
-	relMu      sync.Mutex
-	unreleased map[shardKey]catalogue.Lease
+	lastSweep time.Time // tick only
+	gc        gcState   // tick only, except gcStat
+	gcStat    gcGauges
+	// erasePending: unapplied erasure targets of this node's disks seen by
+	// the last erase pass (a lower bound: the pass reads a bounded batch).
+	erasePending atomic.Int64
+	relMu        sync.Mutex
+	unreleased   map[shardKey]catalogue.Lease
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -651,6 +654,7 @@ func (n *Node) tick(ctx context.Context) {
 		d.store.CloseIdle()
 	}
 	_ = n.refreshDiskStates(ctx)
+	n.erasePass(ctx)
 	n.gcPass(ctx)
 }
 

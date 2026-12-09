@@ -257,6 +257,8 @@ func (n *Node) remoteLookup(ctx context.Context, host catalogue.NodeID, id catal
 	case http.StatusOK:
 	case http.StatusNotFound:
 		return volume.Locator{}, nameindex.ErrNotFound
+	case http.StatusUnavailableForLegalReasons:
+		return volume.Locator{}, nameindex.ErrErased
 	default:
 		return volume.Locator{}, statusErr("lookup", status)
 	}

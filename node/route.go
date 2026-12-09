@@ -316,7 +316,7 @@ func (n *Node) route(w http.ResponseWriter, r *http.Request, bucket, name string
 	}
 	defer pb.free(n)
 	for attempt := range 2 {
-		target, err := n.resolve(ctx, b, idx, r.Method == http.MethodPut, forwarded, attempt > 0 || pre != nil)
+		target, err := n.resolve(ctx, b, idx, r.Method == http.MethodPut || r.Method == http.MethodDelete, forwarded, attempt > 0 || pre != nil)
 		if err != nil {
 			n.fail(w, err)
 			return true

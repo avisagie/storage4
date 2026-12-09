@@ -330,13 +330,13 @@ func TestEraseThenReadAndScan(t *testing.T) {
 	w.Seal(2)
 	f := open(t, fsys)
 	before, _ := Scan(f, nil)
-	if err := Erase(f, []EraseItem{{locs[0], "wrong"}}); !errors.Is(err, ErrMismatch) {
+	if err := Erase(f, []EraseItem{{Loc: locs[0], Name: "wrong"}}); !errors.Is(err, ErrMismatch) {
 		t.Fatalf("wrong name accepted: %v", err)
 	}
-	if err := Erase(f, []EraseItem{{locs[0], "a"}, {locs[1], "b"}}); err != nil {
+	if err := Erase(f, []EraseItem{{Loc: locs[0], Name: "a"}, {Loc: locs[1], Name: "b"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := Erase(f, []EraseItem{{locs[0], "a"}}); err != nil { // idempotent
+	if err := Erase(f, []EraseItem{{Loc: locs[0], Name: "a"}}); err != nil { // idempotent
 		t.Fatal(err)
 	}
 	for i, n := range []string{"a", "b"} {
@@ -488,13 +488,13 @@ func TestCrashSweepErase(t *testing.T) {
 			rng := rand.New(rand.NewPCG(uint64(n), 2))
 			ff := disk.NewFaulty(mem, func() { mem.Crash(rng, mode) }, disk.CrashAt(n, false, nil))
 			if f, err := ff.OpenFile(p, disk.Write); err == nil {
-				Erase(f, []EraseItem{{locs[1], "b"}})
+				Erase(f, []EraseItem{{Loc: locs[1], Name: "b"}})
 			}
 			if !ff.Down() {
 				break
 			}
 			f, _ := mem.OpenFile(p, disk.Write)
-			if err := Erase(f, []EraseItem{{locs[1], "b"}}); err != nil {
+			if err := Erase(f, []EraseItem{{Loc: locs[1], Name: "b"}}); err != nil {
 				t.Fatalf("mode %v n %d: retry: %v", mode, n, err)
 			}
 			res, err := Scan(f, nil)
@@ -515,5 +515,32 @@ func TestCrashSweepErase(t *testing.T) {
 			}
 			f.Close()
 		}
+	}
+}
+
+// Entries of the erasure list carry no name: SkipName erases by locator, but
+// a locator that does not match the record (wrong check) is still refused.
+func TestEraseWithoutNameVerifiesTheLocator(t *testing.T) {
+	fsys := disk.NewMem(disk.MemOptions{})
+	w, _ := Create(fsys, hdr(), Options{Rand: counter()})
+	locs, _ := w.Append([]Entry{entry("a", 300), entry("b", 30)})
+	w.Seal(2)
+	f := open(t, fsys)
+	bad := locs[0]
+	bad.Check++
+	if err := Erase(f, []EraseItem{{Loc: bad, SkipName: true}}); !errors.Is(err, ErrMismatch) {
+		t.Fatalf("wrong check accepted: %v", err)
+	}
+	if _, err := ReadHead(f, locs[0], "a"); err != nil {
+		t.Fatalf("record touched by a refused erase: %v", err)
+	}
+	if err := Erase(f, []EraseItem{{Loc: locs[0], SkipName: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadHead(f, locs[0], "a"); !errors.Is(err, ErrErased) {
+		t.Fatalf("not erased: %v", err)
+	}
+	if _, err := ReadHead(f, locs[1], "b"); err != nil {
+		t.Fatalf("neighbour: %v", err)
 	}
 }

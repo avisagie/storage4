@@ -254,7 +254,7 @@ func testValidation(t *testing.T) {
 	r.want(r.put("/b/ok/a?x=1", []byte("x")), 400)
 	r.want(r.put("/b/ok/x", []byte("x"), "Content-Type", "text/plain"), 415)
 	r.want(r.do("PATCH", "/b/ok/x", nil), 405)
-	r.want(r.do("DELETE", "/b/ok/x", nil), 501)
+	r.want(r.do("DELETE", "/b/ok/x", nil), 404) // no such bucket (erasure is implemented since milestone 8a)
 	r.want(r.put("/elsewhere", nil), 400)
 }
 

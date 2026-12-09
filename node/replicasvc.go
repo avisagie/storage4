@@ -191,6 +191,10 @@ func (n *Node) serveReplica(w http.ResponseWriter, r *http.Request) {
 		out, err = n.hostReadHead(d, k, bucket, body)
 	case verb == "stat" && r.Method == http.MethodPost:
 		out, err = n.hostStat(d, k, bucket)
+	case verb == "versions" && r.Method == http.MethodPost:
+		out, err = n.hostVersions(d, k, bucket, body)
+	case verb == "erase" && r.Method == http.MethodPost:
+		err = n.hostErase(d, k, bucket, body)
 	default:
 		err = &replicaError{http.StatusBadRequest, "unknown replica verb"}
 	}
@@ -213,6 +217,10 @@ func replicaFail(w http.ResponseWriter, err error) {
 		plain(w, http.StatusInsufficientStorage, "volume full")
 	case errors.Is(err, nameindex.ErrNotFound):
 		plain(w, http.StatusNotFound, "not found")
+	case errors.Is(err, nameindex.ErrErased):
+		plain(w, http.StatusUnavailableForLegalReasons, "erased")
+	case errors.Is(err, volume.ErrNotSealed):
+		plain(w, http.StatusConflict, "volume not sealed")
 	case errors.Is(err, disk.ErrNotExist):
 		plain(w, http.StatusGone, "no such volume")
 	case errors.Is(err, volume.ErrShortReplica):

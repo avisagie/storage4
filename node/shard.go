@@ -919,55 +919,59 @@ func (sh *shard) lookupSealed(v catalogue.Volume, name string, excl exclusions) 
 	}
 	n := sh.n
 	sawExcluded := false
-	// Local replicas first, then remote ones (docs/replication.md §6). A "not
-	// found" from any replica is authoritative for the volume: replicas are
-	// identical up to the committed length.
-	var remote []catalogue.Replica
-	for _, rep := range v.Replicas {
-		if rep.State != catalogue.ReplicaOK {
-			continue
-		}
+	// Local replicas first, then remote ones (docs/replication.md §6); replicas
+	// that still have erasures to apply come last (erase-stale), so a stale
+	// copy is the last resort and never the first answer. A "not found" from
+	// any replica is authoritative for the volume: replicas are identical up
+	// to the committed length. An erased record ends the search for the name:
+	// it reads as absent and no older version stands in for it.
+	ctx := context.Background()
+	for _, rep := range n.replicaOrder(v) {
 		if excl[exclKey{rep.Disk, v.ID}] {
 			sawExcluded = true
 			continue
 		}
-		d := n.byID[rep.Disk]
-		if d == nil {
-			remote = append(remote, rep)
+		if d := n.byID[rep.Disk]; d != nil {
+			hit, err := d.store.Lookup(sh.bucket, uint64(v.ID), name)
+			if errors.Is(err, nameindex.ErrNotFound) {
+				return nil, false, nil
+			}
+			if errors.Is(err, nameindex.ErrErased) {
+				return nil, false, errNoSuchName
+			}
+			if err != nil {
+				continue
+			}
+			return &found{disk: d.id, vol: v.ID, head: hit.Head, release: hit.Release, volumeNum: v.VolumeNumber}, false, nil
+		}
+		if n.d.Transport == nil {
 			continue
 		}
-		hit, err := d.store.Lookup(sh.bucket, uint64(v.ID), name)
+		host, ok := n.diskHost(ctx, rep.Disk)
+		if !ok {
+			continue
+		}
+		loc, err := n.remoteLookup(ctx, host, rep.Disk, sh.bucket, uint64(v.ID), name)
 		if errors.Is(err, nameindex.ErrNotFound) {
 			return nil, false, nil
+		}
+		if errors.Is(err, nameindex.ErrErased) {
+			return nil, false, errNoSuchName
 		}
 		if err != nil {
 			continue
 		}
-		return &found{disk: d.id, vol: v.ID, head: hit.Head, release: hit.Release, volumeNum: v.VolumeNumber}, false, nil
-	}
-	if n.d.Transport != nil {
-		ctx := context.Background()
-		for _, rep := range remote {
-			host, ok := n.diskHost(ctx, rep.Disk)
-			if !ok {
-				continue
-			}
-			loc, err := n.remoteLookup(ctx, host, rep.Disk, sh.bucket, uint64(v.ID), name)
-			if errors.Is(err, nameindex.ErrNotFound) {
-				return nil, false, nil
-			}
-			if err != nil {
-				continue
-			}
-			h, release, err := n.remoteReadHead(ctx, host, rep.Disk, sh.bucket, uint64(v.ID), loc, name)
-			if errors.Is(err, errBudget) {
-				return nil, false, err // busy, not unreadable
-			}
-			if err != nil {
-				continue
-			}
-			return &found{disk: rep.Disk, vol: v.ID, head: h, release: release, volumeNum: v.VolumeNumber}, false, nil
+		h, release, err := n.remoteReadHead(ctx, host, rep.Disk, sh.bucket, uint64(v.ID), loc, name)
+		if errors.Is(err, errBudget) {
+			return nil, false, err // busy, not unreadable
 		}
+		if errors.Is(err, volume.ErrErased) {
+			return nil, false, errNoSuchName // erased between the lookup and the read
+		}
+		if err != nil {
+			continue
+		}
+		return &found{disk: rep.Disk, vol: v.ID, head: h, release: release, volumeNum: v.VolumeNumber}, false, nil
 	}
 	if sawExcluded {
 		return nil, false, errNoIntactReplica

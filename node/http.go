@@ -122,8 +122,9 @@ func (n *Node) dispatch(w http.ResponseWriter, r *http.Request, forwarded bool) 
 				n.handleGet(ctx, w, r, bucket, name)
 			}
 		case http.MethodDelete:
-			// Name erasure arrives with milestone 8.
-			plain(w, http.StatusNotImplemented, "erasure is not implemented yet")
+			if !n.routeObject(w, r, bucket, name, forwarded) {
+				n.handleErase(ctx, w, bucket, name)
+			}
 		default:
 			plain(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
