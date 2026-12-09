@@ -16,16 +16,16 @@ type Snapshot struct {
 
 // counters are the node's monotonic counters.
 type counters struct {
-	putsStored, putsDeduplicated, putsRejected  atomic.Uint64
-	gets, bytesIn, bytesOut                     atomic.Uint64
-	volumesSealed, fsyncs, fsyncNanos           atomic.Uint64
-	indexRebuilds, appendRetries, bucketDeletes atomic.Uint64
-	forwards, forwardErrors, misdirected        atomic.Uint64
-	ownerRequests                               atomic.Uint64 // object requests executed here, as the shard owner
-	uncertainWrites                             atomic.Uint64 // PUTs whose latest version could not be read (stored without dedup)
-	leaseExpiredAcks                            atomic.Uint64 // batches not acknowledged because the lease ran out (docs/handover.md §5)
-	forwardExpired                              atomic.Uint64 // forwarded requests refused because their deadline passed
-	volumesFenced                               atomic.Uint64 // other nodes' volumes fenced by a takeover (docs/handover.md §4)
+	putsStored, putsDeduplicated, putsRejected                  atomic.Uint64
+	gets, bytesIn, bytesOut                                     atomic.Uint64
+	volumesSealed, fsyncs, fsyncNanos                           atomic.Uint64
+	indexRebuilds, appendRetries, bucketDeletes, sweepTakeovers atomic.Uint64
+	forwards, forwardErrors, misdirected                        atomic.Uint64
+	ownerRequests                                               atomic.Uint64 // object requests executed here, as the shard owner
+	uncertainWrites                                             atomic.Uint64 // PUTs whose latest version could not be read (stored without dedup)
+	leaseExpiredAcks                                            atomic.Uint64 // batches not acknowledged because the lease ran out (docs/handover.md §5)
+	forwardExpired                                              atomic.Uint64 // forwarded requests refused because their deadline passed
+	volumesFenced                                               atomic.Uint64 // other nodes' volumes fenced by a takeover (docs/handover.md §4)
 }
 
 func (c *counters) snapshot() map[string]uint64 {
@@ -42,6 +42,7 @@ func (c *counters) snapshot() map[string]uint64 {
 		"index_rebuilds":     c.indexRebuilds.Load(),
 		"append_retries":     c.appendRetries.Load(),
 		"bucket_deletes":     c.bucketDeletes.Load(),
+		"sweep_takeovers":    c.sweepTakeovers.Load(),
 		"forwards":           c.forwards.Load(),
 		"forward_errors":     c.forwardErrors.Load(),
 		"misdirected":        c.misdirected.Load(),

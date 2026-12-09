@@ -45,6 +45,13 @@ type Config struct {
 	MemoryBudget int64
 	// LeaseTTL is the shard lease TTL (default 10 s); renewed every TTL/3, and by every heartbeat (docs/handover.md §7).
 	LeaseTTL time.Duration
+	// SweepEvery is how often the background takeover sweep looks for the
+	// unsealed volumes of dead nodes (default LeaseTTL); SweepMaxShards caps
+	// the shards one node takes over per sweep (default 4); SweepDisabled
+	// switches it off (docs/reconcile.md §3 A).
+	SweepEvery     time.Duration
+	SweepMaxShards int
+	SweepDisabled  bool
 	// VolumeMaxSize seals an open volume at this size (default 1 GiB, at
 	// most volume.MaxVolumeSize).
 	VolumeMaxSize int64
@@ -101,6 +108,15 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.LeaseTTL < 0 {
 		return c, fmt.Errorf("%w: negative LeaseTTL", ErrConfig)
+	}
+	if c.SweepEvery == 0 {
+		c.SweepEvery = c.LeaseTTL
+	}
+	if c.SweepMaxShards == 0 {
+		c.SweepMaxShards = 4
+	}
+	if c.SweepEvery < 0 || c.SweepMaxShards < 0 {
+		return c, fmt.Errorf("%w: negative sweep setting", ErrConfig)
 	}
 	if c.VolumeMaxSize == 0 {
 		c.VolumeMaxSize = 1 << 30

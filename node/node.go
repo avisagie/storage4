@@ -114,6 +114,7 @@ type Node struct {
 	// may still be ours. A heartbeat extends every lease of the node, so such
 	// a row would never expire: tick keeps releasing it until the catalogue
 	// says it is gone (docs/handover.md §7).
+	lastSweep  time.Time // tick only
 	relMu      sync.Mutex
 	unreleased map[shardKey]catalogue.Lease
 
@@ -603,6 +604,7 @@ func (n *Node) tick(ctx context.Context) {
 	}
 	if !n.leaving.Load() { // a leaving node takes no lease back
 		n.retryDeferred(ctx)
+		n.sweepOrphans(ctx)
 		n.finishTakeovers(ctx)
 	}
 	now := n.d.Clock.Now()

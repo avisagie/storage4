@@ -36,11 +36,20 @@ type cluster struct {
 	// catFor overrides the catalogue node i starts with (a wrapper around
 	// cat); swapping it on a running node would race its goroutines.
 	catFor map[int]catalogue.Catalogue
+	tweak  func(*Config) // applied to every node's config at start
 }
 
+// newCluster starts n nodes with the background takeover sweep off: these
+// tests are about the request-triggered paths, which the sweep would race
+// for the shard (docs/reconcile.md §3 A). Sweep tests use newClusterWith.
 func newCluster(t *testing.T, n int) *cluster {
+	return newClusterWith(t, n, func(cfg *Config) { cfg.SweepDisabled = true })
+}
+
+// newClusterWith applies tweak to every node's config.
+func newClusterWith(t *testing.T, n int, tweak func(*Config)) *cluster {
 	t.Helper()
-	c := &cluster{t: t, clk: clock.NewFake(time.Date(2026, 11, 19, 8, 0, 0, 0, time.UTC)), net: tmem.New()}
+	c := &cluster{t: t, tweak: tweak, clk: clock.NewFake(time.Date(2026, 11, 19, 8, 0, 0, 0, time.UTC)), net: tmem.New()}
 	c.cat = mem.New(c.clk, testMeta, catalogue.Options{NodeTTL: 30 * time.Second})
 	for i := range n {
 		name := string(rune('a' + i))
@@ -77,6 +86,9 @@ func newCluster(t *testing.T, n int) *cluster {
 func (c *cluster) start(i int) {
 	c.t.Helper()
 	cfg := Config{NodeName: string(rune('a' + i)), InternalToken: "peer", AllowSmallVolumes: true}
+	if c.tweak != nil {
+		c.tweak(&cfg)
+	}
 	var cat catalogue.Catalogue = c.cat
 	if o := c.catFor[i]; o != nil {
 		cat = o
@@ -627,9 +639,14 @@ func TestCatalogueDownIsUnavailableNotServedLocally(t *testing.T) {
 	o := c.owner("bk", "dir/a")
 	from := (o + 1) % 3
 	c.clk.Advance(10 * time.Second) // the receiver's cached bucket entry expires
+	// The wrapper goes in at start: swapping the node's catalogue while its
+	// tick goroutine runs is a data race.
 	down := &downCat{Catalogue: c.cat}
-	down.off = true
-	c.nodes[from].d.Catalogue = down
+	c.stop(from)
+	c.catFor = map[int]catalogue.Catalogue{from: down}
+	c.start(from)
+	c.clk.Advance(10 * time.Second) // the restarted node's bucket cache is empty anyway
+	down.off.Store(true)
 	before := c.nodes[from].Metrics().Snapshot().Counters["owner_requests"]
 	if code, _ := c.do(from, "GET", "/b/bk/dir/a", nil); code != http.StatusServiceUnavailable {
 		t.Fatalf("catalogue down: %d, want 503", code)
@@ -641,11 +658,11 @@ func TestCatalogueDownIsUnavailableNotServedLocally(t *testing.T) {
 
 type downCat struct {
 	catalogue.Catalogue
-	off bool
+	off atomic.Bool
 }
 
 func (d *downCat) GetBucket(ctx context.Context, name string) (catalogue.Bucket, error) {
-	if d.off {
+	if d.off.Load() {
 		return catalogue.Bucket{}, catalogue.ErrUnavailable
 	}
 	return d.Catalogue.GetBucket(ctx, name)

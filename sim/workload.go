@@ -663,19 +663,13 @@ func (w *World) Run() error {
 	}
 	w.note("SETTLE")
 	w.advance(nodeTTL)
-	// A node that is still down stays down: read every name once, so every
-	// shard the pool touches is served, and taken over if its owner is dead
-	// (invariant 13, docs/handover.md §9).
+	// A node that is still down stays down. Nobody reads anything now: the
+	// nodes' own sweep must take over its shards (invariant 13,
+	// docs/reconcile.md §3 A), within a couple of sweep periods.
 	if w.downNode() != nil {
-		w.advance(nodeTTL)
-		for _, b := range w.buckets {
-			for i := range w.cfg.Names {
-				if err := w.get(b, fmt.Sprintf("dir/f%d", i)); err != nil {
-					return fail(err)
-				}
-			}
+		for range 3 {
+			w.advance(nodeTTL)
 		}
-		w.advance(nodeTTL / 3)
 	}
 	if err := w.checkSettled(); err != nil {
 		return fail(err)

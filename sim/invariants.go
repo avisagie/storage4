@@ -10,7 +10,6 @@ import (
 
 	"storage4/catalogue"
 	"storage4/disk"
-	"storage4/names"
 	"storage4/node"
 	"storage4/volume"
 )
@@ -328,13 +327,12 @@ func (w *World) checkSettled() error {
 					continue
 				}
 				if d := w.downNode(); d != nil && v.ID.Node() == d.id {
-					// Invariant 13: a dead owner's volume is taken over by
-					// whoever serves the shard; only a shard nobody served
-					// (no pool name hashes to it) may keep it.
-					if !w.poolTouches(bk, s) || !w.hasLiveReplica(v) {
-						// No pool name reaches the shard, or no usable
-						// replica is on a live node: nobody can take the
-						// volume over until the dead node returns (approved
+					// Invariant 13: a dead owner's volume is taken over by the
+					// nodes' own sweep, with no request touching the shard
+					// (docs/reconcile.md §3 A).
+					if !w.hasLiveReplica(v) {
+						// No usable replica is on a live node: nobody can take
+						// the volume over until the dead node returns (approved
 						// 2026-12-04; seed 801, all replicas on the owner's
 						// own disks after degraded placement).
 						continue
@@ -395,17 +393,6 @@ func (w *World) nodeByID(id catalogue.NodeID) *simNode {
 		}
 	}
 	return nil
-}
-
-// poolTouches reports whether a name of the workload's pool hashes to shard s
-// of bucket b.
-func (w *World) poolTouches(b catalogue.Bucket, s int) bool {
-	for i := range w.cfg.Names {
-		if si, err := names.Shard(fmt.Sprintf("dir/f%d", i), uint32(b.Shards)); err == nil && int(si) == s {
-			return true
-		}
-	}
-	return false
 }
 
 // waitsForDownNode: every usable replica of v is on the node that stays
