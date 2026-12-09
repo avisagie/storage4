@@ -16,8 +16,10 @@ const reportLogMax = 20
 // §3 C): it compares the volume files of the live buckets with the
 // catalogue's volumes that have a replica on the disk. It changes nothing.
 //
-//	unknown  a .vol file the catalogue has no volume for, or whose volume has
-//	         no replica on this disk (a leftover; input for `scan rebuild`)
+//	unknown  a .vol file (one disk's copy of a volume) that the catalogue does
+//	         not list this disk as a replica of: its volume ID is unknown to
+//	         the catalogue, or known but placed on other disks (a leftover;
+//	         input for `scan rebuild`)
 //	stray    a .vol file whose replica the catalogue calls failed or lost
 //
 // Replicas the catalogue lists as ok whose file is missing are not examined

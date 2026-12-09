@@ -61,7 +61,7 @@ Safety argument for "never delete what must stay": a file is moved only because 
 
 At start and with each GC pass, per local disk, compare the files with `ListDiskVolumes(disk)`:
 
-- **unknown**: a `.vol` file of a live bucket that the catalogue has no volume for, or for which this disk is not a replica (leftover of a failed create): counted (`unknown_volumes`), alarm `unknown-volumes` (Warning, count only); never moved or deleted. Input for `scan rebuild` (8).
+- **unknown**: a `.vol` file (this disk's copy of a volume) of a live bucket that the catalogue does not list this disk as a replica of: either its volume ID is unknown to the catalogue, or the volume is known but its three replicas are on other disks (leftover of a failed create): counted (`unknown_volumes`), alarm `unknown-volumes` (Warning, count only); never moved or deleted. Input for `scan rebuild` (8).
 - **stray**: replica `failed` or `lost` here and the file still present: counted only (`stray_replicas`).
 - **Replicas the catalogue lists as `ok` whose file is missing are not examined in 7e.** Finding and handling them is the repair step (8); today they are found when a read or a recovery meets them.
 
