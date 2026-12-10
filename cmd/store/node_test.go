@@ -59,8 +59,7 @@ func startNode(t *testing.T, sdb *sql.DB, name, dir, token, internalToken string
 	done := make(chan int, 1)
 	go func() {
 		done <- e.run(ctx, []string{"node", "--name", name, "--disk", dir, "--listen", "127.0.0.1:0",
-			"--internal-listen", "127.0.0.1:0", "--token-file", token, "--internal-token-file", internalToken,
-			"--min-replica-nodes", "3"})
+			"--internal-listen", "127.0.0.1:0", "--token-file", token, "--internal-token-file", internalToken})
 	}()
 	n := &runningNode{log: out}
 	var once sync.Once

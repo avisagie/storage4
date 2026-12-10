@@ -85,8 +85,9 @@ type Config struct {
 	// beyond it (default 64).
 	MaxOpenVolumes int
 	// MinReplicaNodes is the fewest distinct nodes a new volume's replicas
-	// may span (1..3, default 1). Placement prefers three nodes and falls back
+	// may span (1..3, default 3). Placement prefers three nodes and falls back
 	// to fewer, with an alarm, down to this number (docs/replication.md §8).
+	// A single node must set 1.
 	MinReplicaNodes int
 	// PlaceCutoff stops placing new replicas on a disk filled to this ratio
 	// (0 < cutoff <= 1, default 0.85).
@@ -166,7 +167,7 @@ func (c Config) withDefaults() (Config, error) {
 		return c, fmt.Errorf("%w: negative limit", ErrConfig)
 	}
 	if c.MinReplicaNodes == 0 {
-		c.MinReplicaNodes = 1
+		c.MinReplicaNodes = ReplicaCount
 	}
 	if c.MinReplicaNodes < 1 || c.MinReplicaNodes > ReplicaCount {
 		return c, fmt.Errorf("%w: MinReplicaNodes %d not in 1..%d", ErrConfig, c.MinReplicaNodes, ReplicaCount)

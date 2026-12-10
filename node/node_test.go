@@ -68,6 +68,9 @@ func newRig(t *testing.T, disks int) *rig {
 func newRigWith(t *testing.T, disks int, cfg Config, wrap func(i int, m *disk.Mem) disk.FS) *rig {
 	t.Helper()
 	cfg.NodeName = "n1"
+	if cfg.MinReplicaNodes == 0 {
+		cfg.MinReplicaNodes = 1 // the rig is one node
+	}
 	clk := clock.NewFake(time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC))
 	r := &rig{t: t, clk: clk, alarm: &RecordingAlarms{}, cfg: cfg,
 		cat: newCatalogue(t, clk)}

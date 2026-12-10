@@ -393,7 +393,8 @@ func New(cfg Config) (*World, error) {
 
 func (w *World) nodeConfig(sn *simNode) node.Config {
 	return node.Config{NodeName: sn.name, DefaultShards: 2, LeaseTTL: nodeTTL,
-		VolumeMaxSize: 48 << 10, AllowSmallVolumes: true, VolumeIdle: 3 * time.Minute,
+		MinReplicaNodes: 1, // writes go on while the sim has nodes down
+		VolumeMaxSize:   48 << 10, AllowSmallVolumes: true, VolumeIdle: 3 * time.Minute,
 		GCEvery: simGCEvery, TrashRetention: simTrashRetention,
 		// Parallel replica calls make the order of messages, and so of every
 		// injected fault, depend on goroutine scheduling. Race steps keep them

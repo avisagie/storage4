@@ -32,7 +32,7 @@ STORAGE4_DSN=... store node --name n1 --disk /srv/d1 --disk /srv/d2 \
 - `--listen` (default `:8080`): the client API. `--internal-listen` (default `:8081`): traffic between nodes and `GET /status`. Firewall it from clients. Both are plain HTTP (TLS later, `docs/api.md`).
 - `--advertise HOST:PORT`: how other nodes reach the internal listener. Default: the listening address, or the host name when it listens on every address.
 - Both tokens are required and must differ; `--insecure-no-auth` is for test setups.
-- `--default-shards`, `--memory-budget` (bytes) and `--min-replica-nodes` override the node defaults. **A production cluster of three or more hosts should set `--min-replica-nodes 3`**: the default 1 lets all replicas of a volume land on one host.
+- `--default-shards`, `--memory-budget` (bytes) and `--min-replica-nodes` override the node defaults. `--min-replica-nodes` defaults to 3: no two replicas of a volume share a host, and **new volumes need three live hosts**, so a cluster of exactly three takes no writes that need a new volume while one is down. A single-node or two-node setup must set 1 or 2.
 - A `--disk` that is missing or has no identity file of this cluster is left out with an alarm; the node starts on the others.
 - `SIGINT` or `SIGTERM` stops cleanly: shards are handed over, open volumes sealed. A node also stops, with exit code 1, when a migration makes the catalogue too new for it.
 - Alarms are logged to standard error. `GET /status` on the internal listener (internal token) returns the raised alarms, counters and gauges as JSON.

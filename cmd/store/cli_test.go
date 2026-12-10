@@ -92,7 +92,7 @@ func TestOperatorCommands(t *testing.T) {
 	}
 
 	cat := sqlcat.New(c.sdb, db.SQLite, realClock{}, catalogue.Options{})
-	n, err := node.Start(context.Background(), node.Config{NodeName: "n1", Token: "secret"},
+	n, err := node.Start(context.Background(), node.Config{NodeName: "n1", Token: "secret", MinReplicaNodes: 1},
 		node.Deps{Clock: realClock{}, Rand: rand.Reader, Disks: disks, Catalogue: cat})
 	if err != nil {
 		t.Fatal(err)

@@ -87,7 +87,8 @@ func newClusterWith(t *testing.T, n int, tweak func(*Config)) *cluster {
 
 func (c *cluster) start(i int) {
 	c.t.Helper()
-	cfg := Config{NodeName: string(rune('a' + i)), InternalToken: "peer", AllowSmallVolumes: true}
+	cfg := Config{NodeName: string(rune('a' + i)), InternalToken: "peer", AllowSmallVolumes: true,
+		MinReplicaNodes: 1} // clusters of fewer than three nodes, or with nodes down
 	if c.tweak != nil {
 		c.tweak(&cfg)
 	}

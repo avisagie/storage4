@@ -45,7 +45,7 @@ func TestEraseThroughNode(t *testing.T) {
 		}
 		disks = append(disks, m)
 	}
-	n, err := node.Start(ctx, node.Config{NodeName: "a"}, node.Deps{Clock: clk, Rand: rand.NewChaCha8([32]byte{3}), Disks: disks, Catalogue: cat})
+	n, err := node.Start(ctx, node.Config{NodeName: "a", MinReplicaNodes: 1}, node.Deps{Clock: clk, Rand: rand.NewChaCha8([32]byte{3}), Disks: disks, Catalogue: cat})
 	if err != nil {
 		t.Fatal(err)
 	}

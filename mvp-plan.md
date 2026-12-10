@@ -106,11 +106,12 @@ Carried forward (open):
 
 ## Open issues
 
-Before production use (noted 2026-12-10, from milestone 9b):
+From milestone 9b (noted 2026-12-10):
 
-- **Remote reads are outside the memory budget.** A read served from another node's disk holds the whole record (up to 100 MiB) in memory on the owner, unbounded by `MemoryBudget`. Noted in 7c (`docs/replication.md` §13) as to be bounded before the HTTP transport; not done. Options: reserve from the budget, or stream.
-- **Restarts leave `failed` replicas.** A volume open while one of its hosts stops is sealed without that replica (existing seal rules), so every restart or rolling upgrade needs `store admin repair --apply` afterwards (`docs/commands.md`). Open: accept this as an operating step, or change it (seal logic: human gate).
-- **`--min-replica-nodes` defaults to 1**, which allows all three replicas of a volume on one host. Proposed: default 3, with small setups lowering it. Open: decision.
+- **Remote reads buffer the whole record.** A read from another node's disk transfers and holds the record (up to 100 MiB) in one piece, also for `HEAD` and the dedup metadata comparison; local reads stream in 64 KiB chunks. The owner's copy is under the memory budget (since 7c), the serving node's is not. Proposed: stream it.
+- **Need for repair is not reliably visible.** `replica-unavailable` is raised by whichever node saw the failure and is lost when it restarts; `stray_replicas` is a gauge without an alarm and misses `lost` replicas. `store admin repair` (dry run) is the reliable check. Proposed: an alarm for under-replicated volumes, cleared by repair.
+- Accepted for now (decided 2026-12-10): restarts leave `failed` replicas; run `store admin repair --apply` after a restart or upgrade.
+- Done 2026-12-10: `MinReplicaNodes` defaults to 3 (was 1).
 
 ## Later tasks
 
