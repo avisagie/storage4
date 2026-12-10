@@ -218,16 +218,25 @@ func Start(ctx context.Context, cfg Config, d Deps) (*Node, error) {
 	return n, nil
 }
 
+// CheckCompat says whether this binary may work on a catalogue with the given
+// meta. Nodes and tools call it before they touch anything.
+func CheckCompat(m catalogue.Meta) error {
+	if m.SchemaVersion < requiresSchema {
+		return fmt.Errorf("catalogue schema %d is older than required %d: run `store db migrate`", m.SchemaVersion, requiresSchema)
+	}
+	if m.MinCompat > compatLevel {
+		return fmt.Errorf("this binary (compat %d) is older than the catalogue requires (%d)", compatLevel, m.MinCompat)
+	}
+	return nil
+}
+
 func (n *Node) checkCatalogue(ctx context.Context) error {
 	m, err := n.d.Catalogue.Meta(ctx)
 	if err != nil {
 		return fmt.Errorf("node start: catalogue: %w", err)
 	}
-	if m.SchemaVersion < requiresSchema {
-		return fmt.Errorf("node start: catalogue schema %d is older than required %d: run `store db migrate`", m.SchemaVersion, requiresSchema)
-	}
-	if m.MinCompat > compatLevel {
-		return fmt.Errorf("node start: this binary (compat %d) is older than the catalogue requires (%d)", compatLevel, m.MinCompat)
+	if err := CheckCompat(m); err != nil {
+		return fmt.Errorf("node start: %w", err)
 	}
 	n.meta = m
 	n.incarnation = m.Incarnation
