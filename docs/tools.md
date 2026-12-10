@@ -123,7 +123,7 @@ Automatic detection and scheduling (a coordinator is post-MVP, design-notes §9)
 
 - **Review needed before code:** the new `Repairs` interface and table (catalogue contract), the `readfile` internal verb, and 5.5 if `AddReplica` has to change. None touches lease, handover, epoch, seal, version-ordering, dedup or GC-deletion logic, nor a Permanent item (the on-disk volume format is read, never written differently; the HTTP API of clients is unchanged; the internal verb is not part of it).
 - **Q1 (decided 2026-12-10):** one concurrent copy per node, no bandwidth cap, copies outside the tick.
-- **Q2:** should the planner also repair a replica that `Verify` calls bad but the catalogue calls `ok` (it must set it `lost` first), or only replicas the catalogue already calls `failed`/`lost`? Proposal: both, but only with `--apply`, because setting `lost` stops reads from it.
+- **Q2 (decided 2026-12-10: yes):** the planner also repairs a replica that `Verify` calls bad while the catalogue calls it `ok`: it sets it `lost` first, which stops reads from it, so only with `--apply`.
 
 ## 6. 8d admin
 

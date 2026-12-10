@@ -149,6 +149,11 @@ func (n *Node) replicaOrder(v catalogue.Volume) []catalogue.Replica {
 		if a.ErasePending != b.ErasePending {
 			return !a.ErasePending
 		}
+		// Then copies a read failed on (badCopies). Erase-stale stays the
+		// stronger reason: a copy that may hold erased data is the last resort.
+		if ab, bb := n.bad.has(a.Disk, v.ID), n.bad.has(b.Disk, v.ID); ab != bb {
+			return bb
+		}
 		return n.byID[a.Disk] != nil && n.byID[b.Disk] == nil
 	})
 	return reps

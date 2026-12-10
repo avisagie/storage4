@@ -891,7 +891,7 @@ func (sh *shard) unreadable() {
 func (sh *shard) readOpen(ov *openVolume, loc volume.Locator, name string, excl exclusions) (*found, error) {
 	var lastErr error
 	sawExcluded := false
-	for _, r := range ov.reps {
+	for _, r := range sh.n.openOrder(ov) {
 		if excl[exclKey{r.disk(), ov.vol.ID}] {
 			sawExcluded = true
 			continue

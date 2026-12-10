@@ -624,7 +624,7 @@ func (n *Node) handleGet(ctx context.Context, w http.ResponseWriter, r *http.Req
 		}
 		// The copy failed verification before any byte was sent: try another
 		// replica (docs/api.md §2.2).
-		n.d.Alarms.Raise(AlarmReplicaUnavailable, Warning, "a replica returned a corrupt record")
+		n.readFailed(f)
 		excl[exclKey{bad, f.vol}] = true
 	}
 }
@@ -667,6 +667,7 @@ func (n *Node) serveGet(w http.ResponseWriter, r *http.Request, f *found) (done 
 		if errors.Is(err, format.ErrCorrupt) {
 			return false, f.disk
 		}
+		n.readFailed(f)
 		n.d.Logger.Error("reading a payload failed before sending")
 		plain(w, http.StatusInternalServerError, "internal error")
 		return true, catalogue.DiskID{}
@@ -676,6 +677,7 @@ func (n *Node) serveGet(w http.ResponseWriter, r *http.Request, f *found) (done 
 	for err == nil { // cur is a full chunk; more may follow
 		k2, err2 := io.ReadFull(body, nxt)
 		if !readOK(err2) {
+			n.readFailed(f)             // the client's retry reads another replica
 			panic(http.ErrAbortHandler) // cur is unsent: the body stays short
 		}
 		if _, werr := w.Write(cur[:k]); werr != nil {

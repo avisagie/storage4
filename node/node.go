@@ -76,6 +76,7 @@ type Node struct {
 	routes      routeCache
 	hosted      hostRegistry // open replicas this node writes for owners (replica service)
 	suspects    suspectDisks // remote disks to avoid after a replica failure
+	bad         badCopies    // replicas a read failed on: tried last
 	emptyMu     sync.Mutex
 	knownEmpty  map[catalogue.VolumeID]bool // unsealed volumes this process created but never appended to
 	deferMu     sync.Mutex
