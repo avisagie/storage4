@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -347,5 +348,61 @@ func TestPutDoesNotDedupAgainstAnErasePendingCopy(t *testing.T) {
 	r.n.erasePass(context.Background())
 	if g := r.do("GET", "/b/a/x", nil); g.code != 200 || string(g.body) != "v" {
 		t.Fatalf("the rewritten version was lost: %d %q", g.code, g.body)
+	}
+}
+
+// A replica with an invalid record scans only up to it. The erasure's search
+// for versions must not take that for the whole volume.
+func TestEraseSearchesPastADamagedReplica(t *testing.T) {
+	r := newRigWith(t, 3, Config{DefaultShards: 1}, nil)
+	r.want(r.put("/b/a/y", []byte("other")), 201)
+	r.want(r.put("/b/a/x", []byte("secret")), 201)
+	r.restart() // sealed, indexes written
+	vols, err := r.cat.ListShardVolumes(context.Background(), "a", 0)
+	if err != nil || len(vols) != 1 {
+		t.Fatalf("volumes: %d %v", len(vols), err)
+	}
+	path := volume.Path("a", uint64(vols[0].ID))
+	var x, y volume.Rec
+	first := r.n.local(vols[0].Replicas[0].Disk) // the replica asked first
+	f, err := first.fs.OpenFile(path, disk.Write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := volume.Scan(f, func(rec volume.Rec) error {
+		switch string(rec.Name) {
+		case "x":
+			x = rec
+		case "y":
+			y = rec
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// One flipped byte in the earlier record's name.
+	b := make([]byte, 64)
+	if _, err := f.ReadAt(b, y.Off); err != nil {
+		t.Fatal(err)
+	}
+	b[40] ^= 0xff
+	if _, err := f.WriteAt(b, y.Off); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	r.want(r.do("DELETE", "/b/a/x", nil), 202)
+	for i, d := range r.n.disks {
+		f, err := d.fs.OpenFile(path, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := volume.ReadHead(f, x.Locator, "x"); !errors.Is(err, volume.ErrErased) {
+			t.Errorf("disk %d: the record is not erased after a 202: %v", i, err)
+		}
+		f.Close()
 	}
 }

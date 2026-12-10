@@ -228,12 +228,17 @@ func (n *Node) scanVersions(d *localDisk, bucket string, vol uint64, name string
 	defer f.Close()
 	var out []catalogue.Locator
 	want := []byte(name)
-	_, err = volume.Scan(f, func(r volume.Rec) error {
+	res, err := volume.Scan(f, func(r volume.Rec) error {
 		if r.Type == format.TypeFile && bytes.Equal(r.Name, want) {
 			out = append(out, catalogue.Locator{Volume: catalogue.VolumeID(vol), Seq: r.Seq, Check: r.Check})
 		}
 		return nil
 	})
+	if err == nil && !res.Sealed {
+		// The scan stopped before the seal: records may follow, so this
+		// replica cannot say what the volume holds.
+		err = volume.ErrNotSealed
+	}
 	return out, err
 }
 
