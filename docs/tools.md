@@ -56,13 +56,13 @@ Not changed: on-disk format, HTTP API (`DELETE` was specified), the erasure sema
 
 `scan rebuild` (after `store db init --cluster-id` on an empty database, design-notes §13, or per volume): dedupe volumes by ID preferring a valid seal and the highest epoch, refuse buckets on the deletion list unless restored, **re-apply the erasure list first**, insert buckets, shards, volume numbers and replica locations from the volume headers, rewrite index files. It writes the catalogue, so it needs an `--apply` flag; the default is a dry run. **Decision needed (D2):** is the first version limited to *index* rebuild and verify (no catalogue insertion), with catalogue reconstruction a later step? Recommendation: yes, split: 8b = verify + index rebuild; catalogue reconstruction after review, because it writes the source of truth.
 
-## 5. 8c Repair (design revised 2026-12-09, not implemented)
+## 5. 8c Repair (design revised 2026-12-09; approved and in progress since 2026-12-10)
 
 One path only: **node to node, pulled by the target.** There is no special case for replicas that happen to be local, and no tool that copies between disks it can reach (that was option A, dropped). The replacement goes to a healthy disk, possibly on another host; the broken replica is never repaired in place on a disk that cannot be trusted.
 
-### 5.0 First step: one placement package (`place/`)
+### 5.0 First step: one placement package (`place/`, done 2026-12-10)
 
-Placement lives in `node/place.go` today: `eligibleDisks` (active, on a live node, not suspect, below the fill cutoff) and `placeReplicas` (spread over distinct nodes, power of two choices on fill ratio, then open volumes, then a hash). Both are pure. Before any repair code they move to a new package `place/` that the node and the repair planner both call, so there is one rule and one place to extend it.
+Placement lived in `node/place.go`: `eligibleDisks` (active, on a live node, not suspect, below the fill cutoff) and `placeReplicas` (spread over distinct nodes, power of two choices on fill ratio, then open volumes, then a hash). Both are pure. Before any repair code they moved to a new package `place/` that the node and the repair planner both call, so there is one rule and one place to extend it.
 
 - **Request:** the candidate disks, the replicas the volume **already has**, and how many more are wanted. A new volume has none and wants three; a repair has the surviving `ok` replicas and wants the rest, so node spreading works the same way for both.
 - **Filters stay inputs:** the caller says which disks are suspect and which nodes are leaving (the node knows; the planner does not).

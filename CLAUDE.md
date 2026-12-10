@@ -65,6 +65,7 @@ clock/      Clock interface + Fake (real clock lives in cmd/)
 catalogue/  Catalogue interface; sqlcat/ = PostgreSQL (production) + SQLite (tests/dev only) over database/sql; mem/ = in-memory fake; cattest/ = contract suite
 volume/     single-writer append, group commit, seal, erase, .idx
 nameindex/  open-volume name map, .nidx build (in memory, write once) / read (positioned reads), file-handle LRU
+place/      pure choice of disks for new and replacement replicas
 transport/  node-to-node RPC (forwarding, replica I/O): HTTP impl + in-memory
 node/       public embedding API (Start/Stop/Alarms/Metrics, §15); API handlers, routing, shard leases and handover, lookup, reconcile/GC
 scan/ admin/ db/   tools
