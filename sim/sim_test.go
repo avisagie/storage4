@@ -65,9 +65,10 @@ func TestRacySeeds(t *testing.T) {
 // for byte (race steps excepted: they run requests concurrently on purpose).
 // Seeds 24 and 261 were the last to differ while the clock woke all nodes at
 // once, replica calls ran in parallel and node code walked maps in random
-// order (2026-12-09, docs/sim.md "Determinism").
+// order (2026-12-09, docs/sim.md "Determinism"). Seeds 12 to 622 differed in
+// the disks left behind: a seeded crash and the settle check walked maps.
 func TestSameSeedSameTrace(t *testing.T) {
-	for _, seed := range []uint64{42, 2, 24, 261, 937} {
+	for _, seed := range []uint64{42, 2, 24, 261, 937, 12, 84, 574, 579, 622} {
 		a := runSeed(t, Config{Seed: seed})
 		b := runSeed(t, Config{Seed: seed})
 		if a != b {

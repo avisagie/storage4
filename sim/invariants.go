@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -716,7 +717,10 @@ func (w *World) checkErasedSettled() error {
 	if err != nil {
 		return err
 	}
-	for key, m := range w.model {
+	// In name order: the GETs below rebuild missing index files, so map order
+	// would change the disks from run to run.
+	for _, key := range slices.Sorted(maps.Keys(w.model)) {
+		m := w.model[key]
 		if !m.erasedClean || len(m.unknown) > 0 || m.latest != nil {
 			continue
 		}

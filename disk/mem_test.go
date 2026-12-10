@@ -2,8 +2,11 @@ package disk
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"math/rand/v2"
+	"strings"
 	"testing"
 )
 
@@ -374,5 +377,44 @@ func TestCapacityENOSPC(t *testing.T) {
 	must(t, f.Truncate(100))
 	if n, err := f.WriteAt(make([]byte, 500), 100); n != 500 || err != nil {
 		t.Fatal("space not reclaimed", n, err)
+	}
+}
+
+// A seeded crash must leave the same disk every time: the sim replays seeds.
+func TestCrashIsDeterministic(t *testing.T) {
+	run := func() string {
+		m := NewMem(MemOptions{})
+		var files []File
+		for i := range 20 {
+			f, err := m.OpenFile(fmt.Sprintf("f%02d", i), Create)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files = append(files, f)
+		}
+		if err := m.SyncDir("."); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			if _, err := f.WriteAt(bytes.Repeat([]byte{1}, 2000), 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m.Crash(rand.New(rand.NewPCG(1, 2)), CrashAny)
+		var out strings.Builder
+		for i := range 20 {
+			b, err := ReadFile(m, fmt.Sprintf("f%02d", i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprintf(&out, "%x,", sha256.Sum256(b))
+		}
+		return out.String()
+	}
+	first := run()
+	for range 20 {
+		if run() != first {
+			t.Fatal("the same seed left different files")
+		}
 	}
 }

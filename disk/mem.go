@@ -3,8 +3,10 @@ package disk
 import (
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -436,9 +438,11 @@ func (m *Mem) Crash(rng *rand.Rand, mode CrashMode) {
 	m.nsPend = nil
 
 	// Contents of everything reachable in the durable namespace. Nodes
-	// reachable only through dropped names are gone.
+	// reachable only through dropped names are gone. In path order: rng is
+	// consumed per file, so map order would make a seeded crash unrepeatable.
 	seen := map[*memNode]bool{}
-	for _, n := range m.dur {
+	for _, p := range slices.Sorted(maps.Keys(m.dur)) {
+		n := m.dur[p]
 		if n.isDir || seen[n] {
 			continue
 		}
