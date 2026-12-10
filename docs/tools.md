@@ -1,6 +1,6 @@
 # Milestone 8: erasure, scan, repair, admin (design note)
 
-Status: **design reviewed, decisions D1-D5 made (2026-12-09).** 8a (name erasure) implemented 2026-12-09; 8b (scan verify, index rebuild) implemented 2026-12-09; 8c-8d open. Human gates (CLAUDE.md, `mvp-plan.md`): **erasure** (8a) and anything that deletes data. Sources: design-notes §11 (erasure), §9 (scan realities), `docs/format-v1.md` §7 (erase in place), `docs/volume.md` (`volume.Erase` exists), `docs/catalogue.md` (`Erasures`, `AddReplica` exist), the milestone-6 requirements in `mvp-plan.md`.
+Status: **design reviewed, decisions D1-D5 made (2026-12-09).** 8a (name erasure) implemented 2026-12-09; 8b (scan verify, index rebuild) implemented 2026-12-09; 8c implemented 2026-12-10; 8d implemented 2026-12-10 except `restore` (§6). Human gates (CLAUDE.md, `mvp-plan.md`): **erasure** (8a) and anything that deletes data. Sources: design-notes §11 (erasure), §9 (scan realities), `docs/format-v1.md` §7 (erase in place), `docs/volume.md` (`volume.Erase` exists), `docs/catalogue.md` (`Erasures`, `AddReplica` exist), the milestone-6 requirements in `mvp-plan.md`.
 
 ## 1. What exists
 
@@ -127,9 +127,23 @@ Automatic detection and scheduling (a coordinator is post-MVP, design-notes §9)
 - **Q1 (decided 2026-12-10):** one concurrent copy per node, no bandwidth cap, copies outside the tick.
 - **Q2 (decided 2026-12-10: yes):** the planner also repairs a replica that `Verify` calls bad while the catalogue calls it `ok`: it sets it `lost` first, which stops reads from it, so only with `--apply`.
 
-## 6. 8d admin
+## 6. 8d admin (implemented 2026-12-10, except `restore`)
 
-`store admin` over the catalogue and, where files are involved, the disks: `disk set-state` (active, readonly, gone), `node assign-id`, `bucket delete` (calls the same catalogue path as `DELETE /b/{bucket}`), `erase` (name; same path as the API, with an operator confirmation prompt, `--yes`), `repair`, `restore` (bucket state `restored`, an explicit operator action, design-notes §6), export of the deletion and erasure lists (`ListErasures`). The binary wiring itself belongs to milestone 9; here the commands are library functions in `admin/` with tests, and `cmd/store` only maps flags.
+Library functions in `admin/`; the binary wiring and flags belong to milestone 9. Nothing new in the catalogue interface or the schema. What cannot be undone takes a `Confirm` callback (the command line prompts, or answers yes with `--yes`); without one it is refused.
+
+| Command | Function | Notes |
+|---|---|---|
+| `disk set-state` | `SetDiskState` | reports the volumes with a good replica on the disk, and how many of them have no other. `gone` needs confirmation and the question says so |
+| `node assign-id` | `AssignNodeID` | |
+| `bucket delete` | `DeleteBucket` | the catalogue call behind `DELETE /b/{bucket}`; confirmation |
+| `erase` | `Erase` | `DELETE /b/{bucket}/{name}` against any node, because erasure needs the shard owner's lease; confirmation. Errors never contain the name |
+| (after `erase`) | `PendingErasures` | disks that have not applied every erasure; gone disks stay listed |
+| `repair` | `PlanRepair` | §5, §9 |
+| export lists | `ExportLists`, `ReadLists` | below |
+
+**Export.** A full snapshot of the buckets that are not active and of the erasure list, as JSON lines: a header (`"format":"storage4-lists","version":1`, cluster ID), one line per bucket, one per locator, and a closing line with the counts, so a cut-off file is refused. No file names. Meant to be backed up apart from the catalogue (design-notes §11); how often and where is the operator's runbook.
+
+**`restore` is not implemented.** The state `restored` exists in the schema, but no catalogue call sets it, and the node only refuses `deleted`, so a restored bucket would accept writes, against design-notes §6 ("accepts volume imports, no new writes"). There is also no volume import yet (D2). It needs a design: the catalogue call, refusing writes and new shard leases for writing while still allowing erasure (D5), and what GC does with disks that already trashed the bucket.
 
 ## 7. Open questions for the human
 
