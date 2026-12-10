@@ -1,6 +1,6 @@
 # The `store` binary (`cmd/store`), milestone 9
 
-Status: operator commands implemented 2026-12-10. Still to come: `store node` with the HTTP transport (9b), the failover runbook and drills (9c).
+Status: operator commands (9a) and `store node` with the HTTP transport (9b) implemented 2026-12-10. Still to come: the failover runbook and drills (9c).
 
 `cmd/store` is wiring only; what a command does lives in `db/`, `admin/` and `scan/`. `store` without arguments lists the commands.
 
@@ -20,7 +20,24 @@ Status: operator commands implemented 2026-12-10. Still to come: `store node` wi
 2. `store db init --cluster-name NAME`
 3. `store admin assign-node-id NODE` for every node.
 4. `store admin disk add DIR` for every disk, on its host. DIR is the mounted, empty file system. A disk of this cluster is left as it is; a directory that holds data but no identity file is refused. Check that the file system is mounted: the command cannot tell an empty mount point from an empty disk.
-5. Start the nodes (9b).
+5. Start the nodes (below).
+
+## `store node`
+
+```
+STORAGE4_DSN=... store node --name n1 --disk /srv/d1 --disk /srv/d2 \
+    --token-file /etc/storage4/token --internal-token-file /etc/storage4/internal-token
+```
+
+- `--listen` (default `:8080`): the client API. `--internal-listen` (default `:8081`): traffic between nodes and `GET /status`. Firewall it from clients. Both are plain HTTP (TLS later, `docs/api.md`).
+- `--advertise HOST:PORT`: how other nodes reach the internal listener. Default: the listening address, or the host name when it listens on every address.
+- Both tokens are required and must differ; `--insecure-no-auth` is for test setups.
+- `--default-shards`, `--memory-budget` (bytes) and `--min-replica-nodes` override the node defaults. **A production cluster of three or more hosts should set `--min-replica-nodes 3`**: the default 1 lets all replicas of a volume land on one host.
+- A `--disk` that is missing or has no identity file of this cluster is left out with an alarm; the node starts on the others.
+- `SIGINT` or `SIGTERM` stops cleanly: shards are handed over, open volumes sealed. A node also stops, with exit code 1, when a migration makes the catalogue too new for it.
+- Alarms are logged to standard error. `GET /status` on the internal listener (internal token) returns the raised alarms, counters and gauges as JSON.
+
+**Restarting nodes leaves repair work.** Appends need all replicas, so a volume open while one of its hosts stops is sealed without that replica, which is marked `failed`. After a restart or an upgrade, run `store admin repair` (then `--apply`).
 
 ## Scanning
 

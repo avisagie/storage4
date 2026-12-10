@@ -39,6 +39,9 @@ type localDisk struct {
 	// out of heartbeats and takes nothing new (probe.go).
 	unserved bool
 	probing  bool // a probe is running
+	// capacity and used are what the last measurement said (0: unknown), for
+	// the heartbeat; placement judges fill by them.
+	capacity, used int64
 	// moved: the catalogue has the disk on another node. It is then not this
 	// node's to use (Node.local).
 	moved atomic.Bool

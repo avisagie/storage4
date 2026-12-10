@@ -39,6 +39,9 @@ func (n *Node) probeDisks() {
 		d.mu.Unlock()
 		probe := func() {
 			ok := n.serves(d)
+			if ok {
+				d.measure()
+			}
 			d.mu.Lock()
 			d.probing, d.unserved = false, !ok
 			d.mu.Unlock()
@@ -49,4 +52,20 @@ func (n *Node) probeDisks() {
 			go probe()
 		}
 	}
+}
+
+// measure records how full the disk is, if its file system can tell. It is
+// disk I/O: only from Start and the probe, never from the heartbeat.
+func (d *localDisk) measure() {
+	u, ok := d.fs.(disk.UsageReader)
+	if !ok {
+		return
+	}
+	capacity, used, err := u.Usage()
+	if err != nil {
+		return // keep the last answer
+	}
+	d.mu.Lock()
+	d.capacity, d.used = capacity, used
+	d.mu.Unlock()
 }

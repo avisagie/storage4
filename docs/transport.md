@@ -118,3 +118,11 @@ New open items from the allocation decision: (a) the load measure (leased shards
 2. Sim events and invariants 10–11 against the *current* node (routing disabled, so the new checks must be seen to fire in negative tests).
 3. `node/route.go` and the `Deps.Transport` wiring; sim and L1 tests green.
 4. Docs: api.md gets nothing (no contract change); node.md §2, §7 and design-notes §9 get the 7b rules.
+
+## 11. HTTP transport as built (milestone 9, 2026-12-10)
+
+`transport/httpt`: plain HTTP, one connection pool per node, no proxy, no compression. It owns no listener: `cmd/store` serves `Transport.Handler()` on the internal listener, from before `node.Start` until after `node.Stop`. This replaces `Config.InternalAddr` of §4, which was never added.
+
+- Peer addresses come from the catalogue's live nodes (`Config.Resolve`), cached until a failure.
+- A failure to connect, an unknown address and "no node registered here" are `ErrRefused` (the request never arrived). Everything else is `ErrNetwork` with unknown outcome. Errors never carry the request path, which holds the file name.
+- Timeouts, on the injected clock: a request with `X-Storage4-Deadline` waits until the deadline; any other (replica calls) fails when the peer is silent for 10 s (`ReplicaTimeout`). The limit applies to the answer and to each read of its body, not to the time a slow client takes.

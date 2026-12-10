@@ -47,6 +47,7 @@ type command struct {
 
 var commands = []command{
 	{"version", "", "print the binary version", cmdVersion},
+	{"node", "--name NAME --disk DIR... --token-file F --internal-token-file F [--listen ADDR] [--internal-listen ADDR] [--advertise HOST:PORT]", "run a storage node", cmdNode},
 	{"db bootstrap-sql", "[--database NAME] [--role NAME]", "print the SQL a PostgreSQL superuser runs once", cmdBootstrapSQL},
 	{"db init", "--cluster-name NAME [--cluster-id HEX]", "create the catalogue", cmdInit},
 	{"db status", "", "schema version, pending migrations, live nodes", cmdStatus},

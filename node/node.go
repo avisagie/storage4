@@ -268,6 +268,7 @@ func (n *Node) openDisks(ctx context.Context) error {
 		}
 		ld.store = nameindex.NewStore(fsys, nameindex.Options{
 			MaxHandles: n.cfg.NidxHandles, IdleTimeout: n.cfg.NidxIdle, Clock: n.d.Clock})
+		ld.measure()
 		n.disks = append(n.disks, ld)
 		n.byID[ld.id] = ld
 	}
@@ -722,7 +723,7 @@ func (n *Node) heartbeat(ctx context.Context) error {
 			d.mu.Lock()
 			ok := !d.unserved
 			if ok {
-				beats = append(beats, catalogue.DiskBeat{ID: d.id, OpenVolumes: d.open})
+				beats = append(beats, catalogue.DiskBeat{ID: d.id, CapacityBytes: d.capacity, UsedBytes: d.used, OpenVolumes: d.open})
 			}
 			d.mu.Unlock()
 			if !ok {
