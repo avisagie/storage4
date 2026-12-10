@@ -55,7 +55,7 @@ Limits: file > 100 MiB or metadata > 16 KiB → `413` (checked as early as possi
 - `If-None-Match: "<etag>"` equal to the latest ETag → `304`.
 - Range requests are not supported in v1: `Range` is ignored and the full body returned. **[REVIEW]**
 - `404` name unknown, **or erased** (an erased name is indistinguishable from one that never existed, so erasure leaks nothing; decided 2026-11-07), or bucket unknown; `410` the bucket is deleted.
-- The response body is verified against the record (name, CRCs) before the first byte is sent; a corrupt replica is skipped in favour of another.
+- The record header and name are verified before the first byte is sent. The payload CRC is verified before the first byte for payloads up to 64 KiB; a corrupt replica is then skipped in favour of another within the same request. Larger payloads are streamed and the last chunk is sent only after the CRC verified: if a replica turns out corrupt, the server aborts the connection and the body is shorter than `Content-Length`. A client must treat that as a failed download and retry; the retry is served from another replica where possible. Wrong bytes are never delivered as a complete response.
 
 ### 2.3 `GET /m/{bucket}/{name...}`
 
