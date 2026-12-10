@@ -38,6 +38,8 @@ const (
 	hdrEpoch     = "X-S4-Epoch"     // seal
 	hdrCheck     = "X-S4-Check"     // seal, file mode
 	hdrLenient   = "X-S4-Lenient"   // erase: the replica failed; skip records that do not match
+	hdrOffset    = "X-S4-Offset"    // readfile
+	hdrLength    = "X-S4-Length"    // readfile
 )
 
 type hostKey struct {
@@ -155,6 +157,7 @@ var (
 	errHostUnknownDisk = &replicaError{http.StatusServiceUnavailable, "disk not served by this node"}
 	errHostNoVolume    = &replicaError{http.StatusGone, "no such volume"}
 	errHostNoReplica   = &replicaError{http.StatusConflict, "no open replica (sealed, closed or host restarted)"}
+	errHostNotSealed   = &replicaError{http.StatusConflict, "volume not sealed"}
 	errHostBadRequest  = &replicaError{http.StatusBadRequest, "bad request"}
 	errHostOutOfStep   = &replicaError{http.StatusConflict, "append does not start at the replica's committed length"}
 )
@@ -196,6 +199,8 @@ func (n *Node) serveReplica(w http.ResponseWriter, r *http.Request) {
 		out, err = n.hostVersions(d, k, bucket, body)
 	case verb == "erase" && r.Method == http.MethodPost:
 		err = n.hostErase(d, k, bucket, body, r.Header.Get(hdrLenient) == "1")
+	case verb == "readfile" && r.Method == http.MethodPost:
+		out, err = n.hostReadFile(r, d, k, bucket)
 	default:
 		err = &replicaError{http.StatusBadRequest, "unknown replica verb"}
 	}

@@ -20,6 +20,13 @@ type badCopies struct {
 	m  map[exclKey]bool
 }
 
+// clear forgets a mark: the copy was replaced.
+func (b *badCopies) clear(d catalogue.DiskID, v catalogue.VolumeID) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.m, exclKey{d, v})
+}
+
 func (b *badCopies) mark(d catalogue.DiskID, v catalogue.VolumeID) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

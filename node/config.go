@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"storage4/place"
 )
 
 // Limits shared with docs/api.md.
@@ -14,7 +16,7 @@ const (
 	MaxMetadataSize = 16 << 10
 	// ReplicaCount is the MVP replication factor: every volume lives on
 	// exactly this many distinct disks.
-	ReplicaCount = 3
+	ReplicaCount = place.Replicas
 )
 
 // Config configures a Node. Zero values get the defaults noted per field.
@@ -57,6 +59,11 @@ type Config struct {
 	// it so that the order of replica calls, and with it every injected fault
 	// and every trace, is reproducible (docs/sim.md).
 	SerialReplicaCalls bool
+	// InlineRepair runs repair copies inside the maintenance tick instead of
+	// their own goroutine. Only for the simulator, which needs one thing to
+	// happen at a time; in production a long copy would cost the node its
+	// shard leases.
+	InlineRepair bool
 	// GCEvery is the period of the GC pass over the local disks (default
 	// 10 min); TrashRetention is how long the files of a deleted bucket stay
 	// in the disk's .trash before they are purged (default 24 h; negative:

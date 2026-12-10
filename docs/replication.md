@@ -49,6 +49,7 @@ Paths under `/internal/replica/…` on the internal listener, authenticated by t
 | `erase` | apply erasure-list entries | body (seq, check) pairs; sealed (or failed) replicas only; the host closes a still-open hosted replica first; `X-S4-Lenient: 1` for a failed replica; idempotent |
 | `readhead` | read a record | returns the record's raw bytes at the locator, uninterpreted; the owner verifies them (§6) |
 | `stat` | committed length and sealed flag | for recovery decisions |
+| `readfile` | a piece of a sealed volume file, for repair | `X-S4-Offset`, `X-S4-Length` (at most 4 MiB); read only; refused (`409`) unless the catalogue says the volume is sealed; a short answer is the end of the file (added 2026-12-10, human-approved; `docs/tools.md` §5) |
 
 - **Indexes are built by each replica from its own sealed file**, not shipped by the owner. Today the owner hands the in-memory name map to every local disk's store at seal (`d.store.Write(..., builder)`); remote replicas cannot use that. A scan of a ≤1 GiB volume at seal costs one sequential read. The owner keeps using its in-memory map for local replicas as now (fast path), so single-node behaviour and speed do not change.
 - **Open-replica registry** is in memory only. After a restart of the hosting node it is empty: `append` for an unknown open replica answers `409`, the owner treats the replica as failed and seals (§5). `seal` and `stat` work on files regardless of the registry (recovery).

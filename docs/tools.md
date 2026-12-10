@@ -45,7 +45,7 @@ Each step starts with the simulator (new fault or event, oracle, invariant), the
 
 - Unacknowledged records of a name on a failed replica, and an unacknowledged record of a name in the current open volume (not in its name map), are not found by an erasure. They are unreachable garbage until the replica is repaired or the bucket deleted. A scrub that zeroes the unacknowledged tail of failed replicas would close this.
 - D4: erasing a name that has a version in the open volume seals that volume early; frequent erasures mean many small volumes.
-- A target whose volume file is gone stays pending (gauge `erase_pending`, counter `erase_failures`); a disk with more than `eraseBatch` stuck targets would starve later ones.
+- A target of an `ok` replica whose volume file is gone stays pending (gauge `erase_pending`, counter `erase_failures`); for a `failed` or `lost` replica without a file it counts as applied, there being nothing left to erase (changed 2026-12-10, §9); a disk with more than `eraseBatch` stuck targets would starve later ones.
 - The torn erase head (format-v1 §7): a replica with unapplied erasures may not scan up to its seal until the retry; the sim exempts exactly those replicas from the "ends in its seal" check (approved 2026-12-09) and checks them again at the settle.
 
 Not changed: on-disk format, HTTP API (`DELETE` was specified), the erasure semantics in design-notes §11 ("best effort, in place").
@@ -56,7 +56,7 @@ Not changed: on-disk format, HTTP API (`DELETE` was specified), the erasure sema
 
 `scan rebuild` (after `store db init --cluster-id` on an empty database, design-notes §13, or per volume): dedupe volumes by ID preferring a valid seal and the highest epoch, refuse buckets on the deletion list unless restored, **re-apply the erasure list first**, insert buckets, shards, volume numbers and replica locations from the volume headers, rewrite index files. It writes the catalogue, so it needs an `--apply` flag; the default is a dry run. **Decision needed (D2):** is the first version limited to *index* rebuild and verify (no catalogue insertion), with catalogue reconstruction a later step? Recommendation: yes, split: 8b = verify + index rebuild; catalogue reconstruction after review, because it writes the source of truth.
 
-## 5. 8c Repair (design revised 2026-12-09; approved and in progress since 2026-12-10)
+## 5. 8c Repair (design revised 2026-12-09, implemented 2026-12-10; differences in §9)
 
 One path only: **node to node, pulled by the target.** There is no special case for replicas that happen to be local, and no tool that copies between disks it can reach (that was option A, dropped). The replacement goes to a healthy disk, possibly on another host; the broken replica is never repaired in place on a disk that cannot be trusted.
 
@@ -152,3 +152,18 @@ Not checked: seq gaps (a seq is never reused after a failed append, so gaps are 
 **Sim.** Event `INDEX DAMAGE` (remove or garble a random `.idx`/`.nidx`, own random stream); at the settle `checkScan`: no damage findings, a dry-run rebuild changes nothing, a real rebuild leaves no repairable finding. Reads under damage are covered by the existing oracle.
 
 **Open issue (found by the sim, 2026-12-09): lost `.idx` plus a torn erase.** Erasing a record needs its offset, found through the volume's `.idx` (or a scan). A replica whose erase was torn (header CRC broken, format-v1 §7) stops a scan at that record, so if its `.idx` is also lost, a rebuilt index no longer contains the record and the erase can never complete (`record does not match locator`, retried every pass). Only repair from another replica (8c) fixes it. The sim does not combine the two faults (INDEX DAMAGE skips the `.idx` of volumes with pending erasures on that disk). Related: `scan rebuild` of an `.idx` of a replica with a torn erase head would likewise lose entries past the tear, so run `Verify` and repair first.
+
+## 9. 8c as implemented (2026-12-10)
+
+`place/`, catalogue `Repairs`, planner `admin.PlanRepair`, worker `node/repair.go`, verb `readfile`, report file `scan.Report.Encode` / `scan.DecodeReport` (JSON, `"format": "storage4-scan-report", "version": 1`). Library only: `cmd/store` is still empty, so there is no command to run any of it yet (milestone 9).
+
+**Planner.** `ok` replicas on a disk in state `gone`, or reported `missing-file`, are marked `lost`. Those reported `bad-header`, `not-sealed`, `seal-mismatch` or `tail` are marked **`failed`, not `lost`** as §5.3 said: both stop reads, but a `failed` replica still gets erasure targets, and its file still holds records. It never marks a volume's last `ok` replicas. A replica on a node that is only down is left alone; mark the disk `gone` to replace it. A target on a disk that is not active or whose node is not live is withdrawn and replaced. `replica-differ` is **reported, not acted on**: the finding cannot say which of the two is wrong. A report is a point in time; use fresh ones.
+
+**Worker.** As §5.4, with: no free-space precondition (the node does not know a disk's capacity; a full disk fails the copy); a failed target is retried after `LeaseTTL`, doubling to at most an hour, with alarm `repair-failed` after three failures; temporary files of interrupted copies (`<id>.vol.repair`) are deleted at node start; old indexes are removed before the rename. After `AddReplica` the volume's erasure list is applied to the new file (§5.5). `Config.InlineRepair` runs it in the tick, for the sim only. Counters `repairs_done`, `repair_failures`, `repair_bytes`; gauge `repairs_pending`. Without a transport (single-node mode) nothing is repaired: there is one path.
+
+**Two node changes the sim forced.** The reconcile report does not count a file as unknown if the disk is a repair target for it. The erase pass marks an erasure applied on a `failed` or `lost` replica that has no file; before, a replica replaced elsewhere kept its erasure pending forever.
+
+**Sim.** Event `DISK LOSS` (remove a sealed replica's file, or corrupt its seal, while two others are intact) followed at once by the operator (`scan.Verify` on the live nodes' disks, then the planner), so no existing check sees a broken `ok` replica and none had to be relaxed. Operator runs also happen on their own. At the settle, every sealed volume of a live bucket with a good source on a live node must be back to three `ok` replicas; `checkScan` then verifies the files. Not covered: a repair goroutine running beside requests (unit tests only), and payload corruption found by a read rather than a scan.
+
+**Left open.** A copy interrupted between the rename and `AddReplica` whose target is then withdrawn leaves a file the catalogue does not list (reported as `unknown-volume`); nothing deletes it, and later erasures do not reach it. Findings could later go into the catalogue instead of a file.
+

@@ -21,6 +21,7 @@ const (
 	AlarmUnknownVolumes       AlarmID = "unknown-volumes" // directories or volumes the catalogue does not know (count only)
 	AlarmTrashRestored        AlarmID = "trash-restored"  // a trash entry whose bucket is no longer deleted
 	AlarmGCStuck              AlarmID = "gc-stuck"        // a deleted bucket's files that cannot be moved or purged
+	AlarmRepairFailed         AlarmID = "repair-failed"   // a repair target that keeps failing
 )
 
 // Severity of an alarm.

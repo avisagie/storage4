@@ -617,6 +617,17 @@ func (w *World) Step() error {
 	if w.stepNo > 8 && w.subRng(0x1d7).IntN(25) == 0 {
 		w.damageIndex()
 	}
+	// Replica loss and the operator's repair runs likewise.
+	if w.stepNo > 8 && w.subRng(0x4df).IntN(30) == 0 {
+		if err := w.loseReplica(); err != nil {
+			return err
+		}
+	}
+	if w.stepNo > 8 && w.subRng(0x4de).IntN(25) == 0 {
+		if err := w.runRepair(); err != nil {
+			return err
+		}
+	}
 	switch p := w.rng.IntN(100); {
 	case p < 40:
 		b, name := w.pickName()
@@ -710,6 +721,9 @@ func (w *World) Run() error {
 		}
 	}
 	if err := w.checkSettled(); err != nil {
+		return fail(err)
+	}
+	if err := w.settleRepair(); err != nil {
 		return fail(err)
 	}
 	// GC liveness: after the retention and a few passes everything of a

@@ -121,8 +121,12 @@ type Node struct {
 	// erasePending: unapplied erasure targets of this node's disks seen by
 	// the last erase pass (a lower bound: the pass reads a bounded batch).
 	erasePending atomic.Int64
-	relMu        sync.Mutex
-	unreleased   map[shardKey]catalogue.Lease
+	// Repair (repair.go). repairFailed belongs to the one running repair pass.
+	repairing     atomic.Bool
+	repairPending atomic.Int64
+	repairFailed  map[repairKey]*repairFailure
+	relMu         sync.Mutex
+	unreleased    map[shardKey]catalogue.Lease
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -170,6 +174,7 @@ func Start(ctx context.Context, cfg Config, d Deps) (*Node, error) {
 	if err := n.openDisks(ctx); err != nil {
 		return nil, err
 	}
+	n.removeRepairLeftovers()
 	n.ids, err = loadCounter(ctx, n.nodeID, n.disks, d.Catalogue)
 	if err != nil {
 		n.closeStores()
@@ -595,6 +600,7 @@ func (m nodeMetrics) Snapshot() Snapshot {
 			"trash_restored":  n.gcStat.restored.Load(),
 			"unknown_volumes": n.gcStat.unknownVolumes.Load(),
 			"stray_replicas":  n.gcStat.strayReplicas.Load(),
+			"repairs_pending": n.repairPending.Load(),
 		},
 	}
 }
@@ -676,6 +682,7 @@ func (n *Node) tick(ctx context.Context) {
 	}
 	_ = n.refreshDiskStates(ctx)
 	n.erasePass(ctx)
+	n.startRepair(ctx)
 	n.gcPass(ctx)
 }
 

@@ -14,6 +14,10 @@ import (
 	"storage4/catalogue"
 )
 
+// Replicas is the MVP replication factor: every volume lives on this many
+// distinct disks.
+const Replicas = 3
+
 // Disk is a disk that holds or may take a replica.
 type Disk struct {
 	ID   catalogue.DiskID

@@ -58,6 +58,12 @@ func (s *Store) CloseIdle() { s.pool.closeIdle() }
 // Close closes all cached handles; handles in use close when released.
 func (s *Store) Close() { s.pool.closeAll() }
 
+// ForgetVolume drops the cached handles of one volume: its file was replaced.
+func (s *Store) ForgetVolume(bucket string, volumeId uint64) {
+	s.pool.invalidate(volume.Path(bucket, volumeId))
+	s.pool.invalidate(volume.NidxPath(bucket, volumeId))
+}
+
 // Forget closes the cached handles of every file of bucket (its directory is
 // being moved away). Handles in use close when released.
 func (s *Store) Forget(bucket string) { s.pool.invalidatePrefix(bucket + "/") }

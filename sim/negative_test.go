@@ -420,3 +420,43 @@ func TestCheckFiresOnPendingErasure(t *testing.T) {
 	}
 	wantErr(t, w.checkErasedSettled(), "invariant 16")
 }
+
+// The repair settle check notices a volume that is short of a replica.
+func TestCheckFiresOnMissingReplica(t *testing.T) {
+	w, err := New(Config{Seed: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for range w.cfg.Steps {
+		if err := w.Step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.settleRepair(); err != nil {
+		t.Fatal(err)
+	}
+	vols, err := w.sealedVolumes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range vols {
+		var good []catalogue.DiskID
+		for _, r := range v.Replicas {
+			if r.State == catalogue.ReplicaOK && w.intact(r.Disk, v) {
+				good = append(good, r.Disk)
+			}
+		}
+		if len(good) != 3 {
+			continue
+		}
+		if err := w.cat.SetReplicaState(context.Background(), v.ID, good[0], catalogue.ReplicaLost); err != nil {
+			t.Fatal(err)
+		}
+		if missing, err := w.repairDone(); err != nil || missing == nil {
+			t.Fatalf("the check did not fire: %v %v", missing, err)
+		}
+		return
+	}
+	t.Fatal("no healthy sealed volume to damage")
+}

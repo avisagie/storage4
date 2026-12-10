@@ -22,6 +22,9 @@ const reportLogMax = 20
 //	         input for `scan rebuild`)
 //	stray    a .vol file whose replica the catalogue calls failed or lost
 //
+// A file the disk is a pending repair target for is neither: a repair that
+// was interrupted before it was recorded leaves one, and redoes it.
+//
 // Replicas the catalogue lists as ok whose file is missing are not examined
 // here; the repair step finds them (milestone 8).
 //
@@ -59,6 +62,11 @@ func (n *Node) reportDisk(ctx context.Context, d *localDisk, state map[string]ca
 			files = append(files, file{name, id})
 		}
 	}
+	// Targets before replicas: AddReplica turns one into the other.
+	targets, err := n.d.Catalogue.PendingRepairs(ctx, d.id)
+	if err != nil {
+		return 0, 0
+	}
 	vols, err := n.d.Catalogue.ListDiskVolumes(ctx, d.id)
 	if err != nil {
 		return 0, 0
@@ -75,10 +83,15 @@ func (n *Node) reportDisk(ctx context.Context, d *localDisk, state map[string]ca
 			}
 		}
 	}
+	repairing := make(map[key]bool, len(targets))
+	for _, v := range targets {
+		repairing[key{v.Bucket, uint64(v.ID)}] = true
+	}
 	logged := 0
 	for _, f := range files {
 		st, ok := rep[key(f)]
 		switch {
+		case repairing[key(f)]:
 		case !ok:
 			unknown++
 			if logged < reportLogMax {

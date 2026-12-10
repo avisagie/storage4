@@ -356,8 +356,9 @@ func (d *localDisk) scanIdx(bucket string, vol uint64) (*volume.Idx, error) {
 }
 
 // erasePass applies the pending erasures of this node's disks (the pull path)
-// and records them as applied. A disk that cannot apply an entry (the volume
-// file is gone, a read error) keeps it pending and the failure is counted.
+// and records them as applied. A disk that cannot apply an entry (a read
+// error, or the file of an ok replica is gone) keeps it pending and the
+// failure is counted.
 func (n *Node) erasePass(ctx context.Context) {
 	var pending int64
 	buckets := map[catalogue.VolumeID]string{}
@@ -394,7 +395,11 @@ func (n *Node) erasePass(ctx context.Context) {
 				}
 			}
 			vl := byVol[vid]
-			if err := n.applyErasures(d, bucket, uint64(vid), vl, lenient[vid]); err != nil {
+			err := n.applyErasures(d, bucket, uint64(vid), vl, lenient[vid])
+			// A failed or lost replica without a file has nothing left to
+			// erase (a repair put the replacement elsewhere). If the disk is
+			// refilled, AddReplica makes the erasure pending again.
+			if err != nil && !(lenient[vid] && errors.Is(err, disk.ErrNotExist)) {
 				n.cnt.eraseFailures.Add(1)
 				n.d.Logger.Warn("erase pass: erasure not applied", "volume", fmt.Sprintf("%016x", uint64(vid)), "err", err.Error())
 				continue

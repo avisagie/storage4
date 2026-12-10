@@ -28,6 +28,7 @@ type counters struct {
 	forwardExpired                                              atomic.Uint64 // forwarded requests refused because their deadline passed
 	volumesFenced                                               atomic.Uint64 // other nodes' volumes fenced by a takeover (docs/handover.md §4)
 	erasuresRecorded, erasuresApplied, eraseFailures            atomic.Uint64 // docs/tools.md §3
+	repairsDone, repairFailures, repairBytes                    atomic.Uint64 // docs/tools.md §5
 }
 
 func (c *counters) snapshot() map[string]uint64 {
@@ -59,5 +60,8 @@ func (c *counters) snapshot() map[string]uint64 {
 		"erasures_recorded":  c.erasuresRecorded.Load(),
 		"erasures_applied":   c.erasuresApplied.Load(),
 		"erase_failures":     c.eraseFailures.Load(),
+		"repairs_done":       c.repairsDone.Load(),
+		"repair_failures":    c.repairFailures.Load(),
+		"repair_bytes":       c.repairBytes.Load(),
 	}
 }

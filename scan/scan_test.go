@@ -1,8 +1,11 @@
 package scan_test
 
 import (
+	"bytes"
 	"context"
 	"math/rand/v2"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -268,4 +271,25 @@ func locOf(t *testing.T, f disk.File, seq uint32) volume.Locator {
 		t.Fatalf("locate seq %d: %v", seq, err)
 	}
 	return loc
+}
+
+func TestReportFile(t *testing.T) {
+	want := &scan.Report{Volumes: 3, Findings: []scan.Finding{
+		{Kind: scan.KindMissingFile, Disk: catalogue.DiskID{1, 2}, Bucket: "a", Volume: 0x0001000000000007, Detail: "gone"},
+		{Kind: scan.KindIdxStale, Disk: catalogue.DiskID{3}, Bucket: "b", Volume: 9},
+	}}
+	var buf bytes.Buffer
+	if err := want.Encode(&buf); err != nil {
+		t.Fatal(err)
+	}
+	got, err := scan.DecodeReport(&buf)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%v: %+v", err, got)
+	}
+	for _, bad := range []string{"", "{}", `{"format":"storage4-scan-report","version":2}`,
+		`{"format":"storage4-scan-report","version":1,"findings":[{"disk":"zz"}]}`} {
+		if _, err := scan.DecodeReport(strings.NewReader(bad)); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
 }

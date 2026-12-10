@@ -397,7 +397,9 @@ func (w *World) nodeConfig(sn *simNode) node.Config {
 		// Parallel replica calls make the order of messages, and so of every
 		// injected fault, depend on goroutine scheduling. Race steps keep them
 		// parallel (they are not reproducible anyway).
-		SerialReplicaCalls: !w.cfg.Races}
+		SerialReplicaCalls: !w.cfg.Races,
+		// A repair goroutine would be work quiesce cannot see.
+		InlineRepair: true}
 }
 
 func (w *World) startNode(sn *simNode) error {
