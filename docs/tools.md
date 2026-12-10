@@ -50,6 +50,21 @@ Each step starts with the simulator (new fault or event, oracle, invariant), the
 
 Not changed: on-disk format, HTTP API (`DELETE` was specified), the erasure semantics in design-notes §11 ("best effort, in place").
 
+### 3.1 Proposed 2026-12-10, awaiting review: erasures on a damaged `failed` replica
+
+**Gap** (confirmed by a throwaway test). A failed replica usually has no `.idx`, so its records are found by `volume.Scan`, which stops at the first invalid one. The lenient rule then skips every listed record it did not find and counts it **applied**. Payload stays on the disk and nothing shows as pending. Two ways to get there: damage in an earlier record; or a crash during the erase itself (torn head write, format-v1 §7), where the retry no longer finds the very record it was erasing.
+
+**Proposal.**
+
+1. **Find records by their headers, not by validity.** For erasure only: walk the file by the 24-byte fixed header's lengths, without checking either CRC; where no header parses, resync as format-v1 §5 describes. `volume.Erase` still writes only where seq, check and length match the locator, and already finishes a torn head. This alone fixes both cases above, and an `ok` replica without a usable `.idx` after a torn erase no longer stays pending for ever.
+2. **Count "applied" only on evidence.** On a failed replica a listed record that was not erased counts as applied only if the replica never held it: the walk reached the seal, or the end of the file at a record boundary, without meeting its seq; or it met that seq with another check. Otherwise it stays pending, the node logs bucket and volume ID, and `store admin pending-erasures` shows the disk.
+3. **A record cut off by the end of the file** is erased as far as the file goes (the file is not extended).
+4. **What stays pending** (the 24 header bytes themselves are damaged) is cleared by repair putting a new copy on that disk, or by the operator removing the stray file (a failed replica without a file counts as applied, as today).
+
+Rejected: zeroing a damaged failed replica wholesale (it may be the last readable copy of its other records), and removing it automatically (GC deletes only for deleted buckets).
+
+Unchanged: on-disk format, erasure list, behaviour for healthy replicas. Tests: the two cases above and a cut-off record (L1, in `volume/` and `node/`); sim invariant 16 extended to failed replicas with nothing pending (stricter than the scope approved 2026-12-09). Not covered: unacknowledged records the list does not name (first open issue above).
+
 ## 4. 8b scan (no node needed)
 
 `scan verify` reads volume files straight from the disks (`disk.FS`) and compares them with the catalogue and the index files; no keys needed for v1. It reports, per disk: structural errors (CRC, framing, seq gaps beyond erased records), replica differences (a difference only in `erased-file` records is an erasure not yet applied: finish it, do not report corruption), files the catalogue does not know (the 7e `unknown` finding, now with detail), missing files for `ok` replicas, stale index files. Read-only.
