@@ -105,5 +105,6 @@ Carried forward (open):
 
 ## Later tasks
 
+- **Disk moves between nodes** (required 2026-12-10, human): design proposed in `docs/disk.md` "Moving disks between nodes", awaiting approval. Changes the identity file, `RegisterDisk` and the ID counter's safety net. Do before any real disk is formatted, so before `disk add` (milestone 9).
 - **Single-copy mode (replication factor 1, RAID underneath).** Noted 2026-12-10; requirements and what stands in the way in `docs/design-notes.md` §16. Needs a design and human review first: it touches seal, recovery and version ordering, and the record scan. Not scheduled.
 

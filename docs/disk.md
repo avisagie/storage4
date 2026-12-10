@@ -43,6 +43,17 @@ crc32c <8 lower-case hex digits>
 
 The CRC-32C (same as `format`) covers every byte before the `crc32c` line. The decoder accepts only this exact canonical form. `node_id` is the 16-bit node part of volume IDs.
 
+## Moving disks between nodes (required 2026-12-10; design proposed, not approved or implemented)
+
+Moving a disk to another node is part of operating the store. The rule above that a node refuses a disk naming another node works against it and is to go. Where a disk is belongs in the catalogue, not on the disk.
+
+Proposed:
+1. Drop the `node_id` line from the identity file (still `storage4-disk 1`: no disk exists yet). A node checks cluster ID and disk ID only.
+2. `RegisterDisk` moves the disk to the node presenting it, unless the node it is registered to is live and still reporting it (`docs/tools.md` §10): then `ErrDiskConflict`, which catches a cloned or doubly attached disk.
+3. The volume-ID counter's safety net asks the catalogue for the highest volume ID the node ever used. Today it looks only at volumes on the disks present, so a node whose disks were moved away and replaced could start over.
+
+Replicas, erasure and repair targets are recorded per disk and follow it. A move can leave two replicas of a volume on one node; nothing moves them again. The destination node needs a restart to take a disk up.
+
 ## Directory layout (decided 2026-11-05)
 
 A node is configured with a list of directories, normally mount points (tests use temporary directories). Each becomes one `disk.OS` rooted there; the node never mounts anything. At startup every directory must hold a valid identity file whose cluster and node ID match the configuration, and no two directories may share a `disk_id`.
