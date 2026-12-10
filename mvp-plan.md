@@ -106,7 +106,7 @@ Carried forward (open):
 
 ## Open issues
 
-- **Erasure bug (found 2026-12-10, under investigation).** Racy sim seed 1441 intermittently ends with live records of an erased name after the settle (invariant 16), about 1 run in 20, also before the streaming-read change.
+- **Erasure bug (found 2026-12-10, fix awaiting approval).** The search for a name's versions scans one replica and ignores that the scan stopped early at an invalid record (damage, or an erasure caught half-applied): `DELETE` answers `202` and the versions behind that record are never listed, so they stay on every replica. Racy sim seed 1441 shows it about 1 run in 20. Proposed: a replica whose scan does not reach the seal cannot answer; try the next, `503` if none (`node/erase.go` `scanVersions`). Related, not covered: applying an erasure to a `failed` replica with an invalid record skips what lies behind it and counts it applied.
 
 From milestone 9b (noted 2026-12-10):
 
