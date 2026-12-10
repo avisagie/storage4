@@ -64,21 +64,9 @@ func scan(f disk.File, size int64, fn func(Rec) error) (ScanResult, error) {
 	var res ScanResult
 	res.Size = size
 	w := &window{f: f, size: size}
-	hb, err := w.peek(0, format.PreludeLen)
+	hdr, first, err := w.volumeHeader()
 	if err != nil {
-		return res, fmt.Errorf("volume scan: header: %w", err)
-	}
-	p, err := format.DecodePrelude(hb)
-	if err != nil {
-		return res, fmt.Errorf("volume scan: %w", err)
-	}
-	hb, err = w.peek(0, format.PreludeLen+int(p.HeaderLen))
-	if err != nil {
-		return res, fmt.Errorf("volume scan: header: %w", err)
-	}
-	hdr, first, err := format.DecodeVolumeHeader(hb)
-	if err != nil {
-		return res, fmt.Errorf("volume scan: %w", err)
+		return res, err
 	}
 	res.Header, res.FirstOff, res.End = hdr, int64(first), int64(first)
 
@@ -143,6 +131,28 @@ func scan(f disk.File, size int64, fn func(Rec) error) (ScanResult, error) {
 		}
 	}
 	return res, nil
+}
+
+// volumeHeader decodes the volume header; first is the offset of the first
+// record.
+func (w *window) volumeHeader() (hdr format.VolumeHeader, first int, err error) {
+	hb, err := w.peek(0, format.PreludeLen)
+	if err != nil {
+		return hdr, 0, fmt.Errorf("volume scan: header: %w", err)
+	}
+	p, err := format.DecodePrelude(hb)
+	if err != nil {
+		return hdr, 0, fmt.Errorf("volume scan: %w", err)
+	}
+	hb, err = w.peek(0, format.PreludeLen+int(p.HeaderLen))
+	if err != nil {
+		return hdr, 0, fmt.Errorf("volume scan: header: %w", err)
+	}
+	hdr, first, err = format.DecodeVolumeHeader(hb)
+	if err != nil {
+		return hdr, 0, fmt.Errorf("volume scan: %w", err)
+	}
+	return hdr, first, nil
 }
 
 // verifyPayload streams region B and compares payload_CRC. A read error

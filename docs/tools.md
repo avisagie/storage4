@@ -50,20 +50,20 @@ Each step starts with the simulator (new fault or event, oracle, invariant), the
 
 Not changed: on-disk format, HTTP API (`DELETE` was specified), the erasure semantics in design-notes §11 ("best effort, in place").
 
-### 3.1 Proposed 2026-12-10, awaiting review: erasures on a damaged `failed` replica
+### 3.1 Erasures on a damaged `failed` replica (approved and implemented 2026-12-10)
 
-**Gap** (confirmed by a throwaway test). A failed replica usually has no `.idx`, so its records are found by `volume.Scan`, which stops at the first invalid one. The lenient rule then skips every listed record it did not find and counts it **applied**. Payload stays on the disk and nothing shows as pending. Two ways to get there: damage in an earlier record; or a crash during the erase itself (torn head write, format-v1 §7), where the retry no longer finds the very record it was erasing.
+**Gap** (confirmed by test). A failed replica usually has no `.idx`, so its records were found by `volume.Scan`, which stops at the first invalid one. The lenient rule then skipped every listed record it did not find and counted it **applied**: payload stayed on the disk and nothing showed as pending. Two ways to get there: damage in an earlier record; or a crash during the erase itself (torn head write, format-v1 §7), where the retry no longer finds the very record it was erasing.
 
-**Proposal.**
+**Rule.**
 
-1. **Find records by their headers, not by validity.** For erasure only: walk the file by the 24-byte fixed header's lengths, without checking either CRC; where no header parses, resync as format-v1 §5 describes. `volume.Erase` still writes only where seq, check and length match the locator, and already finishes a torn head. This alone fixes both cases above, and an `ok` replica without a usable `.idx` after a torn erase no longer stays pending for ever.
-2. **Count "applied" only on evidence.** On a failed replica a listed record that was not erased counts as applied only if the replica never held it: the walk reached the seal, or the end of the file at a record boundary, without meeting its seq; or it met that seq with another check. Otherwise it stays pending, the node logs bucket and volume ID, and `store admin pending-erasures` shows the disk.
+1. **Find records by their headers, not by validity.** For erasure only: walk the file by the 24-byte fixed header's lengths, without checking either CRC; where no header parses, resync as format-v1 §5 describes (`volume.Locate`). Lengths from a header whose CRC fails are trusted only if a record, or the end of the data, is where they say: a corrupted length must not zero a neighbour. A failed replica is always located this way, even if it still has an `.idx`. `volume.Erase` still writes only where seq, check and length match the locator, and already finishes a torn head. This alone fixes both cases above, and an `ok` replica without a usable `.idx` after a torn erase no longer stays pending for ever.
+2. **Count "applied" only on evidence.** On a failed replica a listed record that was not erased counts as applied only if the replica never held it: the walk accounted for the whole file (records up to its end, which may be zeros, less than a header, or a cut-off record) and did not meet its (seq, check). Otherwise it stays pending, the node logs bucket and volume ID, and `store admin pending-erasures` shows the disk.
 3. **A record cut off by the end of the file** is erased as far as the file goes (the file is not extended).
-4. **What stays pending** (the 24 header bytes themselves are damaged) is cleared by repair putting a new copy on that disk, or by the operator removing the stray file (a failed replica without a file counts as applied, as today).
+4. **What stays pending** (a header too damaged to find or trust the record) is cleared by repair putting a new copy on that disk, or by the operator removing the stray file (a failed replica without a file counts as applied, as today).
 
 Rejected: zeroing a damaged failed replica wholesale (it may be the last readable copy of its other records), and removing it automatically (GC deletes only for deleted buckets).
 
-Unchanged: on-disk format, erasure list, behaviour for healthy replicas. Tests: the two cases above and a cut-off record (L1, in `volume/` and `node/`); sim invariant 16 extended to failed replicas with nothing pending (stricter than the scope approved 2026-12-09). Not covered: unacknowledged records the list does not name (first open issue above).
+Unchanged: on-disk format, erasure list, behaviour for healthy replicas. If one record of a volume cannot be settled, the volume's whole batch stays pending (the rest is erased; retrying is harmless). Tests: L1 in `volume/` (including a crash at every step of an erase) and `node/`; sim invariant 16 also covers the committed part of failed replicas with nothing pending, and INDEX DAMAGE no longer spares the `.idx` of a volume with pending erasures (§8). Not covered: unacknowledged records the list does not name (first open issue above); and `lost` replicas, which get no erasure targets: if the file of one still exists (a disk that returns), erased content stays on it until the file is replaced or removed.
 
 ## 4. 8b scan (no node needed)
 
@@ -180,7 +180,7 @@ Not checked: seq gaps (a seq is never reused after a failed append, so gaps are 
 
 **Sim.** Event `INDEX DAMAGE` (remove or garble a random `.idx`/`.nidx`, own random stream); at the settle `checkScan`: no damage findings, a dry-run rebuild changes nothing, a real rebuild leaves no repairable finding. Reads under damage are covered by the existing oracle.
 
-**Open issue (found by the sim, 2026-12-09): lost `.idx` plus a torn erase.** Erasing a record needs its offset, found through the volume's `.idx` (or a scan). A replica whose erase was torn (header CRC broken, format-v1 §7) stops a scan at that record, so if its `.idx` is also lost, a rebuilt index no longer contains the record and the erase can never complete (`record does not match locator`, retried every pass). Only repair from another replica (8c) fixes it. The sim does not combine the two faults (INDEX DAMAGE skips the `.idx` of volumes with pending erasures on that disk). Related: `scan rebuild` of an `.idx` of a replica with a torn erase head would likewise lose entries past the tear, so run `Verify` and repair first.
+**Closed 2026-12-10 by §3.1 for erasure (found by the sim, 2026-12-09): lost `.idx` plus a torn erase.** Erasing a record needs its offset, found through the volume's `.idx` (or a scan). A replica whose erase was torn (header CRC broken, format-v1 §7) stops a scan at that record, so if its `.idx` is also lost, a rebuilt index no longer contains the record and the erase can never complete (`record does not match locator`, retried every pass). Only repair from another replica (8c) fixes it. The sim does not combine the two faults (INDEX DAMAGE skips the `.idx` of volumes with pending erasures on that disk). Related: `scan rebuild` of an `.idx` of a replica with a torn erase head would likewise lose entries past the tear, so run `Verify` and repair first.
 
 ## 9. 8c as implemented (2026-12-10)
 

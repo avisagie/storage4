@@ -107,7 +107,8 @@ Carried forward (open):
 ## Open issues
 
 - Fixed 2026-12-10 (approved): `DELETE` could answer `202` without listing every version, when the replica scanned for them had an invalid record before one (racy sim seed 1441). A replica whose scan does not reach the seal no longer answers (`TestEraseSearchesPastADamagedReplica`).
-- **Open (erasure):** applying an erasure to a `failed` replica with an invalid record, also one torn by a crash during that erase, counts it applied with the payload still on disk. Proposal awaiting review: `docs/tools.md` §3.1.
+- **Fixed 2026-12-10 (erasure):** an erasure on a damaged or half-erased `failed` replica no longer counts as applied with the payload on disk (`docs/tools.md` §3.1).
+- **Open (erasure):** `lost` replicas get no erasure targets; a `lost` replica whose file still exists keeps erased content (seen in sim seed 43).
 
 From milestone 9b (noted 2026-12-10):
 

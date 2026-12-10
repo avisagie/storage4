@@ -753,10 +753,12 @@ func (w *World) nodeOfDisk(mem *disk.Mem) *simNode {
 }
 
 // liveCommittedRecords counts the live records of name in the committed part
-// of the sealed volumes of bucket, on ok replicas on disks of live nodes. A
-// failed replica may hold unacknowledged records the erasure list cannot name
-// (docs/tools.md), and a down node cannot apply anything. Scope approved
-// 2026-12-09.
+// of the sealed volumes of bucket, on disks of live nodes: a down node cannot
+// apply anything (scope approved 2026-12-09). A failed replica counts
+// too unless an erasure is still pending on it (since 2026-12-10,
+// docs/tools.md §3.1); only its committed part, since it may hold
+// unacknowledged records the erasure list cannot name. Not lost replicas:
+// lost replicas get no erasure targets.
 func (w *World) liveCommittedRecords(bucket, name string) (int, string, error) {
 	ctx := context.Background()
 	bk, err := w.cat.GetBucket(ctx, bucket)
@@ -775,7 +777,7 @@ func (w *World) liveCommittedRecords(bucket, name string) (int, string, error) {
 			}
 			for _, r := range v.Replicas {
 				mem := w.diskMem[r.Disk]
-				if sn := w.nodeOfDisk(mem); r.State != catalogue.ReplicaOK || sn == nil || sn.n == nil {
+				if sn := w.nodeOfDisk(mem); r.State == catalogue.ReplicaLost || r.State == catalogue.ReplicaFailed && r.ErasePending || sn == nil || sn.n == nil {
 					continue
 				}
 				f, err := mem.OpenFile(volume.Path(bucket, uint64(v.ID)), 0)

@@ -36,6 +36,9 @@ type EraseItem struct {
 // format-v1 §7) is finished without a name check; the name was zeroed, so
 // the 24-byte header and the locator are all there is to compare.
 //
+// A record cut off by the end of the file is erased as far as the file goes;
+// the file is never extended.
+//
 // Erase is meant for sealed volumes. On an open volume a crash inside the
 // head write can end the valid prefix at that record.
 func Erase(f disk.File, items []EraseItem) error {
@@ -64,7 +67,11 @@ func eraseOne(f disk.File, it EraseItem, zeros []byte) error {
 	if fh.Type != format.TypeFile && fh.Type != format.TypeErased {
 		return fmt.Errorf("volume erase @%d: type %d: %w", loc.Off, fh.Type, ErrNotFileRecord)
 	}
-	head := make([]byte, fh.HeadLen(0))
+	size, err := f.Size()
+	if err != nil {
+		return fmt.Errorf("volume erase @%d: %w", loc.Off, err)
+	}
+	head := make([]byte, min(int64(fh.HeadLen(0)), size-loc.Off))
 	if err := readFull(f, head, loc.Off); err != nil {
 		return fmt.Errorf("volume erase @%d: %w", loc.Off, err)
 	}
@@ -78,10 +85,11 @@ func eraseOne(f disk.File, it EraseItem, zeros []byte) error {
 	if err != nil {
 		return fmt.Errorf("volume erase @%d: %w", loc.Off, err)
 	}
-	if _, err := f.WriteAt(eh, loc.Off); err != nil {
+	pos, end := loc.Off+int64(len(eh)), loc.Off+int64(len(eh))+int64(fh.RegionBLen(0))
+	end = min(end, size)
+	if _, err := f.WriteAt(eh[:len(head)], loc.Off); err != nil {
 		return fmt.Errorf("volume erase @%d: %w", loc.Off, err)
 	}
-	pos, end := loc.Off+int64(len(eh)), loc.Off+int64(len(eh))+int64(fh.RegionBLen(0))
 	for pos < end {
 		n := min(int64(len(zeros)), end-pos)
 		if _, err := f.WriteAt(zeros[:n], pos); err != nil {

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -404,5 +405,81 @@ func TestEraseSearchesPastADamagedReplica(t *testing.T) {
 			t.Errorf("disk %d: the record is not erased after a 202: %v", i, err)
 		}
 		f.Close()
+	}
+}
+
+// On a failed replica an erasure counts as applied only when the record is
+// zeroed or was provably never there (docs/tools.md §3.1).
+func TestEraseOnADamagedFailedReplica(t *testing.T) {
+	headLen := int64(format.RecordHeaderLen + 1 + 32 + 4) // names x, y; no metadata
+	for _, tc := range []struct {
+		name    string
+		damage  func(x, y volume.Rec) int64 // offset of the byte to flip
+		pending int
+	}{
+		{"earlier record body", func(_, y volume.Rec) int64 { return y.Off + headLen }, 0},
+		{"torn erase head", func(x, _ volume.Rec) int64 { return x.Off + format.RecordHeaderLen }, 0},
+		{"record header", func(x, _ volume.Rec) int64 { return x.Off }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			r := newRigWith(t, 3, Config{DefaultShards: 1}, nil)
+			r.want(r.put("/b/a/y", []byte("other")), 201)
+			r.want(r.put("/b/a/x", []byte("secret-payload")), 201)
+			r.restart()
+			vols, err := r.cat.ListShardVolumes(ctx, "a", 0)
+			if err != nil || len(vols) != 1 {
+				t.Fatalf("volumes: %d %v", len(vols), err)
+			}
+			id, bad := vols[0].ID, vols[0].Replicas[2].Disk
+			path := volume.Path("a", uint64(id))
+			d := r.n.local(bad)
+			f, err := d.fs.OpenFile(path, disk.Write)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			var x, y volume.Rec
+			if _, err := volume.Scan(f, func(rec volume.Rec) error {
+				switch string(rec.Name) {
+				case "x":
+					x = rec
+				case "y":
+					y = rec
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			off := tc.damage(x, y)
+			b := []byte{0}
+			if _, err := f.ReadAt(b, off); err != nil {
+				t.Fatal(err)
+			}
+			b[0] ^= 0xff
+			if _, err := f.WriteAt(b, off); err != nil {
+				t.Fatal(err)
+			}
+			// A replica that failed never got an index.
+			if err := d.fs.Remove(volume.IdxPath("a", uint64(id))); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.cat.SetReplicaState(ctx, id, bad, catalogue.ReplicaFailed); err != nil {
+				t.Fatal(err)
+			}
+
+			r.want(r.do("DELETE", "/b/a/x", nil), 202)
+			r.n.erasePass(ctx)
+			if p := pendingErasures(t, r); p != tc.pending {
+				t.Fatalf("pending: %d, want %d", p, tc.pending)
+			}
+			data := make([]byte, x.Len)
+			if _, err := f.ReadAt(data, x.Off); err != nil {
+				t.Fatal(err)
+			}
+			if left := bytes.Contains(data, []byte("secret-payload")); left != (tc.pending > 0) {
+				t.Fatalf("payload left on the failed replica: %v", left)
+			}
+		})
 	}
 }

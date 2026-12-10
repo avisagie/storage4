@@ -403,6 +403,32 @@ func TestCheckFiresOnSurvivingErasedRecord(t *testing.T) {
 	wantErr(t, w.checkErasedSettled(), "invariant 16")
 }
 
+// A failed replica with nothing pending must not hold the record either.
+func TestCheckFiresOnErasedRecordOnFailedReplica(t *testing.T) {
+	w := newWorld(t)
+	fill(t, w)
+	m := w.nm("bk0", "dir/f0")
+	m.latest, m.erasedClean = nil, true
+	ctx := context.Background()
+	for s := range 8 {
+		vols, err := w.cat.ListShardVolumes(ctx, "bk0", s)
+		if err != nil {
+			continue
+		}
+		for _, v := range vols {
+			for _, r := range v.Replicas {
+				if err := w.cat.SetReplicaState(ctx, v.ID, r.Disk, catalogue.ReplicaFailed); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	n, _, err := w.liveCommittedRecords("bk0", "dir/f0")
+	if err != nil || n == 0 {
+		t.Fatalf("records on failed replicas not seen: %d %v", n, err)
+	}
+}
+
 // Invariant 16, liveness: an erasure still pending on a live node's disk
 // after the settle.
 func TestCheckFiresOnPendingErasure(t *testing.T) {

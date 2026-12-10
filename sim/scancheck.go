@@ -24,16 +24,6 @@ func (w *World) damageIndex() {
 	sort.Slice(ids, func(i, j int) bool { return string(ids[i][:]) < string(ids[j][:]) })
 	id := ids[rg.IntN(len(ids))]
 	fsys := w.diskMem[id]
-	// A replica whose erase was torn (format-v1 §7) can only be erased again
-	// through its old .idx: a rebuilt one stops at the torn head. Losing the
-	// .idx on top of a torn erase is a double fault that needs repair from
-	// another replica (milestone 8c), so the sim does not combine them.
-	pending := map[string]bool{}
-	if ps, err := w.cat.PendingErasures(context.Background(), id, 1<<20); err == nil {
-		for _, p := range ps {
-			pending[fmt.Sprintf("%016x.idx", uint64(p.Volume))] = true
-		}
-	}
 	var files []string
 	root, _ := fsys.ReadDir(".")
 	for _, b := range root {
@@ -42,7 +32,7 @@ func (w *World) damageIndex() {
 			continue
 		}
 		for _, e := range ents {
-			if strings.HasSuffix(e, ".nidx") || strings.HasSuffix(e, ".idx") && !pending[e] {
+			if strings.HasSuffix(e, ".nidx") || strings.HasSuffix(e, ".idx") {
 				files = append(files, b+"/"+e)
 			}
 		}
