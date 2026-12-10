@@ -79,7 +79,7 @@ A sealed volume needs repair when the catalogue lists fewer than three `ok` repl
 
 New table `repair_targets (volume_id, disk_id, created_ms, PRIMARY KEY (volume_id, disk_id))` in `0001_initial.sql` (no deployments, so no new migration), and a new interface `Repairs`, like the erasure list:
 
-- `AddRepairTarget(ctx, volume, disk)`: the volume must be sealed (`ErrVolumeNotSealed`), the disk active (`ErrDiskNotActive`), and must not already hold an `ok` replica of it. Idempotent. A `lost` or `failed` row of the same disk is allowed (see 5.5).
+- `AddRepairTarget(ctx, volume, disk)`: the volume must be sealed (`ErrVolumeNotSealed`), the disk active (`ErrDiskUnavailable`), and must not already hold an `ok` replica of it (`ErrReplicaExists`). Idempotent. A `lost` or `failed` row of the same disk is allowed (see 5.5).
 - `PendingRepairs(ctx, disk)`: the targets the node owning the disk must work on, with the volume's bucket, shard, volume number, committed length and record count.
 - `CancelRepairTarget(ctx, volume, disk)`: operator or planner withdraws it.
 - Completion is `AddReplica` (exists): in one transaction it records the replica as `ok`, records pending erasure targets for every erasure of the volume (covering erasures recorded while the copy ran) and deletes the repair target. A volume whose bucket is deleted, or that has no good source, leaves the target pending and harmless.
@@ -107,9 +107,11 @@ For each pending repair target on a disk of this node, one at a time:
 
 Repair never writes to, closes or fences the source replica and never touches open volumes. It needs no lease and no epoch: the volume is sealed, its content immutable except for erasure.
 
-### 5.5 What the catalogue contract must allow (to confirm in the implementation)
+### 5.5 Refilling a disk (settled 2026-12-10)
 
-`AddReplica` onto a disk that already has a `lost` or `failed` row of the same volume sets the row to `ok` instead of failing, so a healthy disk that lost one file can be refilled. If the disk itself is bad, the planner picks another disk. I will check the existing `AddReplica` and `SetReplicaState` code and contract tests; changing `AddReplica` semantics for an existing row is a catalogue change and goes to review.
+`AddReplica` already sets a `lost` or `failed` row of the same disk back to `ok`, so a healthy disk that lost one file can be refilled. If the disk itself is bad, the planner picks another disk.
+
+It did keep the disk's old *applied* erasure marks. A failed replica can be marked applied only because its short file never had the record, also while a repair onto the same disk is running, and the refilled copy would then keep erased data. **Changed (human-approved):** `AddReplica` makes every erasure of the volume pending again. Because a mark made just before can still arrive just after, the worker also applies the volume's whole erasure list to the new file itself, after `AddReplica`.
 
 ### 5.6 Sim
 

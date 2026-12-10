@@ -157,6 +157,27 @@ func (c *nodeCat) SetReplicaState(ctx context.Context, id catalogue.VolumeID, d 
 	return c.Catalogue.SetReplicaState(ctx, id, d, s)
 }
 
+func (c *nodeCat) AddReplica(ctx context.Context, id catalogue.VolumeID, d catalogue.DiskID) error {
+	if err := c.down(); err != nil {
+		return err
+	}
+	return c.Catalogue.AddReplica(ctx, id, d)
+}
+
+func (c *nodeCat) AddRepairTarget(ctx context.Context, id catalogue.VolumeID, d catalogue.DiskID) error {
+	if err := c.down(); err != nil {
+		return err
+	}
+	return c.Catalogue.AddRepairTarget(ctx, id, d)
+}
+
+func (c *nodeCat) PendingRepairs(ctx context.Context, d catalogue.DiskID) ([]catalogue.Volume, error) {
+	if err := c.down(); err != nil {
+		return nil, err
+	}
+	return c.Catalogue.PendingRepairs(ctx, d)
+}
+
 func (c *nodeCat) Heartbeat(ctx context.Context, n catalogue.NodeBeat, d []catalogue.DiskBeat) (catalogue.Meta, error) {
 	if err := c.down(); err != nil {
 		return catalogue.Meta{}, err

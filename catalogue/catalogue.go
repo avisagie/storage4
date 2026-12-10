@@ -78,6 +78,7 @@ type Catalogue interface {
 	Leases
 	Volumes
 	Erasures
+	Repairs
 	Cluster
 	// Meta reads the catalogue's identity. The caller compares ClusterID with
 	// its local state, SchemaVersion with its requires_schema and MinCompat
@@ -256,10 +257,30 @@ type Volumes interface {
 	// admin (repair) both use it. ErrVolumeNotFound, ErrReplicaNotFound.
 	SetReplicaState(ctx context.Context, id VolumeID, disk DiskID, s ReplicaState) error
 	// AddReplica records a finished re-replication of a sealed volume
-	// (ErrVolumeNotSealed otherwise) to an active disk. Idempotent. The new
-	// replica gets a pending target for every erasure of the volume, because
-	// it was copied from a replica that may not have applied them yet.
+	// (ErrVolumeNotSealed otherwise) to an active disk, as an ok replica, and
+	// removes the disk's repair target for the volume, all in one transaction.
+	// Idempotent. Every erasure of the volume becomes a pending target of the
+	// disk, also one the disk had applied before: that was another file, and
+	// the copy may predate the erasure.
 	AddReplica(ctx context.Context, id VolumeID, disk DiskID) error
+}
+
+// ---- repair ----
+
+// Repairs is the durable list of replicas to be rebuilt (docs/tools.md §5):
+// the planner adds a target, the node that has the disk copies the volume to
+// it and AddReplica completes it.
+type Repairs interface {
+	// AddRepairTarget asks for a replica of the sealed volume on the active
+	// disk. Idempotent. A failed or lost replica row of the disk is allowed.
+	// ErrVolumeNotFound, ErrVolumeNotSealed, ErrUnknownDisk,
+	// ErrDiskUnavailable, ErrReplicaExists (the disk has an ok replica).
+	AddRepairTarget(ctx context.Context, id VolumeID, disk DiskID) error
+	// PendingRepairs returns the volumes the disk is a repair target of,
+	// ordered by volume ID.
+	PendingRepairs(ctx context.Context, disk DiskID) ([]Volume, error)
+	// CancelRepairTarget withdraws a target. Idempotent.
+	CancelRepairTarget(ctx context.Context, id VolumeID, disk DiskID) error
 }
 
 // ---- erasure list ----

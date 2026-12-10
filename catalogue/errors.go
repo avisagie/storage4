@@ -23,6 +23,7 @@ var (
 	ErrEpochMismatch    = errors.New("catalogue: volume epoch changed")
 	ErrSealMismatch     = errors.New("catalogue: volume sealed with different values")
 	ErrReplicaNotFound  = errors.New("catalogue: disk is not a replica of the volume")
+	ErrReplicaExists    = errors.New("catalogue: disk already has an ok replica of the volume")
 	ErrErasureNotFound  = errors.New("catalogue: no such erasure target")
 	ErrNodeNotFound     = errors.New("catalogue: node not found")
 	ErrNodeIDInUse      = errors.New("catalogue: node ID in use by another live instance")

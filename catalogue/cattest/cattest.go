@@ -111,6 +111,7 @@ func Run(t *testing.T, f Factory) {
 		"Replicas":              testReplicas,
 		"Erasures":              testErasures,
 		"ErasePendingFlag":      testErasePendingFlag,
+		"RepairTargets":         testRepairTargets,
 		"Cluster":               testCluster,
 		"Heartbeat":             testHeartbeat,
 		"HeartbeatRenewsLeases": testHeartbeatRenewsLeases,
@@ -601,6 +602,71 @@ func testErasures(t *testing.T, f Factory) {
 	p, _ = e.c.PendingErasures(e.ctx, disk(12), 10)
 	if len(p) != 2 || p[0].Seq != 5 || p[1].Seq != 6 {
 		t.Fatalf("%v", p)
+	}
+}
+
+func testRepairTargets(t *testing.T, f Factory) {
+	e := newEnv(t, f)
+	e.cluster(2)
+	e.bucket("b", 1)
+	l := e.lease("b", 0, 1)
+	e.must(e.c.SetDiskState(e.ctx, disk(12), catalogue.DiskActive))
+	v1 := e.open(l, 1, disk(11), disk(21))
+	v2 := e.open(l, 2, disk(11), disk(21))
+	pending := func(d catalogue.DiskID) []catalogue.Volume {
+		t.Helper()
+		vs, err := e.c.PendingRepairs(e.ctx, d)
+		e.must(err)
+		return vs
+	}
+	// Only sealed volumes, active known disks, and not onto an ok replica.
+	e.is(e.c.AddRepairTarget(e.ctx, v1.ID, disk(12)), catalogue.ErrVolumeNotSealed)
+	for _, v := range []catalogue.Volume{v1, v2} {
+		ep, err := e.c.BeginSeal(e.ctx, l, v.ID)
+		e.must(err)
+		e.must(e.c.FinishSeal(e.ctx, l, v.ID, ep, 100, 3))
+	}
+	e.is(e.c.AddRepairTarget(e.ctx, vol(1, 9), disk(12)), catalogue.ErrVolumeNotFound)
+	e.is(e.c.AddRepairTarget(e.ctx, v1.ID, disk(99)), catalogue.ErrUnknownDisk)
+	e.is(e.c.AddRepairTarget(e.ctx, v1.ID, disk(21)), catalogue.ErrReplicaExists)
+	e.must(e.c.SetDiskState(e.ctx, disk(12), catalogue.DiskReadOnly))
+	e.is(e.c.AddRepairTarget(e.ctx, v1.ID, disk(12)), catalogue.ErrDiskUnavailable)
+	e.must(e.c.SetDiskState(e.ctx, disk(12), catalogue.DiskActive))
+	// Listed per disk in volume order, with what the copier needs. Idempotent.
+	e.must(e.c.AddRepairTarget(e.ctx, v2.ID, disk(12)))
+	e.must(e.c.AddRepairTarget(e.ctx, v1.ID, disk(12)))
+	e.must(e.c.AddRepairTarget(e.ctx, v1.ID, disk(12)))
+	got := pending(disk(12))
+	if len(got) != 2 || got[0].ID != v1.ID || got[1].ID != v2.ID || got[0].CommittedLength != 100 || got[0].RecordCount != 3 ||
+		got[0].Bucket != "b" || got[0].VolumeNumber != v1.VolumeNumber || len(got[0].Replicas) != 2 {
+		t.Fatalf("%+v", got)
+	}
+	if len(pending(disk(11))) != 0 {
+		t.Fatal("targets are per disk")
+	}
+	e.must(e.c.CancelRepairTarget(e.ctx, v2.ID, disk(12)))
+	e.must(e.c.CancelRepairTarget(e.ctx, v2.ID, disk(12)))
+	if got = pending(disk(12)); len(got) != 1 || got[0].ID != v1.ID {
+		t.Fatalf("%+v", got)
+	}
+	// A failed or lost row does not block a target; AddReplica completes it.
+	e.must(e.c.SetReplicaState(e.ctx, v1.ID, disk(21), catalogue.ReplicaLost))
+	e.must(e.c.AddRepairTarget(e.ctx, v1.ID, disk(21)))
+	e.must(e.c.AddReplica(e.ctx, v1.ID, disk(21)))
+	if len(pending(disk(21))) != 0 || len(pending(disk(12))) != 1 {
+		t.Fatal("AddReplica removes the disk's target only")
+	}
+	// An erasure the disk had applied is pending again after AddReplica: the
+	// mark was for another file.
+	locs := []catalogue.Locator{{Volume: v2.ID, Seq: 1, Check: 7}}
+	e.must(e.c.AddErasures(e.ctx, l, locs))
+	e.must(e.c.MarkErasureApplied(e.ctx, disk(21), locs))
+	e.must(e.c.SetReplicaState(e.ctx, v2.ID, disk(21), catalogue.ReplicaLost))
+	e.must(e.c.AddReplica(e.ctx, v2.ID, disk(21)))
+	p, err := e.c.PendingErasures(e.ctx, disk(21), 10)
+	e.must(err)
+	if fmt.Sprint(p) != fmt.Sprint(locs) {
+		t.Fatalf("pending after refill: %v", p)
 	}
 }
 

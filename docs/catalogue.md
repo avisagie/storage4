@@ -34,12 +34,13 @@ The Go interface in `catalogue/catalogue.go` is the source of truth (every metho
 | `Buckets` | `CreateBucket` (idempotent; conflict on different S; deleted refuses), `GetBucket`, `DeleteBucket` (also clears the bucket's shard leases), `ListBuckets` |
 | `Leases` | `AcquireShard`, `RenewShard`, `ReleaseShard`, `ShardOwner` |
 | `Volumes` | `OpenVolume(lease, OpenParams)`, `BeginSeal`, `FinishSeal`, `GetVolume`, `ListShardVolumes` (newest volume number first), `ListDiskVolumes`, `ListNodeUnsealedVolumes` (open or sealing volumes owned by a node, by volume ID; added 2026-12-03, human-approved), `SetReplicaState`, `AddReplica` |
+| `Repairs` | `AddRepairTarget`, `PendingRepairs`, `CancelRepairTarget` (added 2026-12-10, human-approved; `docs/tools.md` §5) |
 | `Erasures` | `AddErasures`, `ShardErasures`, `PendingErasures`, `MarkErasureApplied`, `ListErasures` (paged export) |
 | `Cluster` | `AssignNodeID`, `RegisterDisk`, `SetDiskState`, `Heartbeat` (with `NodeBeat.LeaseTTL > 0` it also extends the node's unexpired shard leases to now + LeaseTTL, in the same transaction; never shortens, never revives an expired lease, nothing extended when the beat is refused; 7d step 6), `Goodbye` (clean shutdown frees the node ID at once; added 2026-11-05), `LiveNodes`, `Disks` |
 
 Details settled while writing the contract suite (all enforced by `cattest`):
 - `OpenVolume` requires the volume ID's node part to equal the lease holder's node ID, distinct registered **active** disks, and `CipherID` equal to the bucket's. Refusals consume no volume number.
-- `AddReplica` only for **sealed** volumes and active disks; the new replica gets a pending erasure target for every erasure of the volume, because it was copied from a replica that may not have applied them yet. `AddErasures` creates targets only for non-lost replicas.
+- `AddReplica` only for **sealed** volumes and active disks; every erasure of the volume becomes a pending target of the disk, also one it had applied before (changed 2026-12-10, human-approved: that mark was for another file, and the copy may predate the erasure). It also removes the disk's repair target, in the same transaction. `AddErasures` creates targets only for non-lost replicas.
 - `FinishSeal` is a no-op when repeated with the same values, `ErrSealMismatch` with different ones, `ErrEpochMismatch` if another `BeginSeal` intervened.
 - `RenewShard` of an expired but untaken lease succeeds; of a superseded or cleared one, `ErrLeaseLost`.
 - `SetDiskState`: `gone` is terminal (`ErrDiskGone`). `Heartbeat` refuses unknown nodes (`ErrNodeNotFound`), a second live instance of a node ID (`ErrNodeIDInUse`) and disks not registered to that node.
@@ -113,6 +114,8 @@ erasures(volume_id text REFERENCES volumes, seq bigint, chk bigint, created_ms b
 erasure_targets(volume_id text, seq bigint, disk_id text REFERENCES disks, applied_ms bigint,
                 PRIMARY KEY (volume_id, seq, disk_id), FOREIGN KEY (volume_id, seq) REFERENCES erasures)
 ```
+
+`repair_targets(volume_id, disk_id, created_ms)`, primary key `(volume_id, disk_id)`, index on `disk_id`.
 
 Indexes: `volumes(bucket, shard, volume_number DESC)`, `volume_replicas(disk_id)`, `erasure_targets(disk_id) WHERE applied_ms IS NULL` (PostgreSQL partial; SQLite supports it too).
 

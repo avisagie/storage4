@@ -37,6 +37,9 @@ node_beats|seen_ms|bigint|NO
 nodes|created_ms|bigint|NO
 nodes|name|text|NO
 nodes|node_id|int|NO
+repair_targets|created_ms|bigint|NO
+repair_targets|disk_id|text|NO
+repair_targets|volume_id|text|NO
 schema_migrations|applied_by|text|NO
 schema_migrations|applied_ms|bigint|NO
 schema_migrations|kind|text|NO

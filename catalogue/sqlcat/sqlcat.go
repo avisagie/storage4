@@ -686,7 +686,12 @@ func (c *Catalogue) AddReplica(ctx context.Context, id catalogue.VolumeID, disk 
 			return err
 		}
 		_, err := c.exec(ctx, tx, `INSERT INTO erasure_targets (volume_id, seq, disk_id)
-			SELECT volume_id, seq, ? FROM erasures WHERE volume_id = ? ON CONFLICT DO NOTHING`, disk.String(), id.String())
+			SELECT volume_id, seq, ? FROM erasures WHERE volume_id = ?
+			ON CONFLICT (volume_id, seq, disk_id) DO UPDATE SET applied_ms = NULL`, disk.String(), id.String())
+		if err != nil {
+			return err
+		}
+		_, err = c.exec(ctx, tx, "DELETE FROM repair_targets WHERE volume_id = ? AND disk_id = ?", id.String(), disk.String())
 		return err
 	})
 }

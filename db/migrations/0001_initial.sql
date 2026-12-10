@@ -92,6 +92,17 @@ CREATE TABLE volume_replicas (
 
 CREATE INDEX replicas_by_disk ON volume_replicas (disk_id);
 
+-- Replicas to be rebuilt (docs/tools.md §5). A row is removed when the replica
+-- is recorded, or when the planner withdraws it.
+CREATE TABLE repair_targets (
+  volume_id  text   NOT NULL REFERENCES volumes (volume_id),
+  disk_id    text   NOT NULL REFERENCES disks (disk_id),
+  created_ms bigint NOT NULL,
+  PRIMARY KEY (volume_id, disk_id)
+);
+
+CREATE INDEX repair_targets_by_disk ON repair_targets (disk_id);
+
 CREATE TABLE erasures (
   volume_id  text   NOT NULL REFERENCES volumes (volume_id),
   seq        bigint NOT NULL CHECK (seq >= 1),

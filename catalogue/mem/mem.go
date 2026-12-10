@@ -72,6 +72,7 @@ type state struct {
 	volumes    map[catalogue.VolumeID]*volRow
 	erasures   map[erasureKey]uint32 // check
 	targets    map[targetKey]int64   // applied ms; 0 = pending
+	repairs    map[repairKey]bool
 	nodes      map[catalogue.NodeID]*nodeRow
 	nodeByName map[string]catalogue.NodeID
 	disks      map[catalogue.DiskID]*diskRow
@@ -94,6 +95,7 @@ func New(clk clock.Clock, meta catalogue.Meta, o catalogue.Options) *Catalogue {
 		volumes:    map[catalogue.VolumeID]*volRow{},
 		erasures:   map[erasureKey]uint32{},
 		targets:    map[targetKey]int64{},
+		repairs:    map[repairKey]bool{},
 		nodes:      map[catalogue.NodeID]*nodeRow{},
 		nodeByName: map[string]catalogue.NodeID{},
 		disks:      map[catalogue.DiskID]*diskRow{},
@@ -534,11 +536,70 @@ func (c *Catalogue) AddReplica(ctx context.Context, id catalogue.VolumeID, disk 
 	r.replicas[disk] = catalogue.ReplicaOK
 	for e := range c.erasures {
 		if e.vol == id {
-			if _, ok := c.targets[targetKey{e, disk}]; !ok {
-				c.targets[targetKey{e, disk}] = 0
-			}
+			c.targets[targetKey{e, disk}] = 0 // pending, even if applied before
 		}
 	}
+	delete(c.repairs, repairKey{id, disk})
+	return nil
+}
+
+// ---- repair ----
+
+type repairKey struct {
+	vol  catalogue.VolumeID
+	disk catalogue.DiskID
+}
+
+func (c *Catalogue) AddRepairTarget(ctx context.Context, id catalogue.VolumeID, disk catalogue.DiskID) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.volumes[id]
+	if r == nil {
+		return catalogue.ErrVolumeNotFound
+	}
+	if r.v.State != catalogue.VolumeSealed {
+		return catalogue.ErrVolumeNotSealed
+	}
+	dr := c.disks[disk]
+	switch {
+	case dr == nil:
+		return catalogue.ErrUnknownDisk
+	case dr.d.State != catalogue.DiskActive:
+		return catalogue.ErrDiskUnavailable
+	}
+	if s, ok := r.replicas[disk]; ok && s == catalogue.ReplicaOK {
+		return catalogue.ErrReplicaExists
+	}
+	c.repairs[repairKey{id, disk}] = true
+	return nil
+}
+
+func (c *Catalogue) PendingRepairs(ctx context.Context, disk catalogue.DiskID) ([]catalogue.Volume, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []catalogue.Volume
+	for k := range c.repairs {
+		if k.disk == disk {
+			out = append(out, c.snapshot(c.volumes[k.vol]))
+		}
+	}
+	slices.SortFunc(out, func(a, b catalogue.Volume) int { return cmp.Compare(a.ID, b.ID) })
+	return out, nil
+}
+
+func (c *Catalogue) CancelRepairTarget(ctx context.Context, id catalogue.VolumeID, disk catalogue.DiskID) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.repairs, repairKey{id, disk})
 	return nil
 }
 
