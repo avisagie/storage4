@@ -134,6 +134,36 @@ func TestInit(t *testing.T) {
 	})
 }
 
+func TestNewIncarnation(t *testing.T) {
+	eachDialect(t, func(t *testing.T, d db.Dialect) {
+		tl, clk, _ := tool(t, d)
+		if _, _, err := tl.NewIncarnation(ctx); err == nil {
+			t.Fatal("accepted an uninitialised database")
+		}
+		res, err := tl.Init(ctx, db.InitOptions{ClusterName: "c"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Same instant as Init: the value must still change.
+		before, after, err := tl.NewIncarnation(ctx)
+		if err != nil || before != res.Meta.Incarnation || after != before+1 {
+			t.Fatalf("same instant: %d -> %d, %v", before, after, err)
+		}
+		clk.Advance(time.Hour)
+		before, after, err = tl.NewIncarnation(ctx)
+		if err != nil || after != clk.Now().UnixMilli() || after <= before {
+			t.Fatalf("later: %d -> %d, %v", before, after, err)
+		}
+		st, err := tl.Status(ctx)
+		if err != nil || st.Meta.Incarnation != after {
+			t.Fatalf("status: %+v, %v", st.Meta, err)
+		}
+		if st.Meta.ClusterID != res.Meta.ClusterID || st.Meta.SchemaVersion != res.Meta.SchemaVersion {
+			t.Fatalf("other columns changed: %+v", st.Meta)
+		}
+	})
+}
+
 func TestInitReusesGivenClusterID(t *testing.T) {
 	eachDialect(t, func(t *testing.T, d db.Dialect) {
 		tl, _, _ := tool(t, d)

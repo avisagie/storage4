@@ -202,3 +202,17 @@ func TestParseFlagsAnywhere(t *testing.T) {
 		t.Fatalf("got %q yes=%v err=%v", got, *yes, err)
 	}
 }
+
+func TestNewIncarnationAsksFirst(t *testing.T) {
+	c := cli{t, dbtest.OpenSQLite(t)}
+	c.ok("initialised", "db", "init", "--cluster-name", "x")
+	before := c.ok("incarnation", "db", "status")
+	c.expect(exitFailed, "not confirmed", "db", "new-incarnation")
+	if after := c.ok("incarnation", "db", "status"); after != before {
+		t.Fatalf("changed without a yes:\n%s%s", before, after)
+	}
+	c.ok("->", "db", "new-incarnation", "--yes")
+	if after := c.ok("incarnation", "db", "status"); after == before {
+		t.Fatalf("unchanged:\n%s", after)
+	}
+}

@@ -7,6 +7,7 @@ fmt:
 
 vet:
 	go vet ./...
+	go vet -tags e2e ./cmd/store
 
 staticcheck:
 	staticcheck ./...
@@ -34,3 +35,8 @@ pg-start:
 	scripts/pg-start.sh
 pg-stop:
 	scripts/pg-stop.sh
+
+.PHONY: e2e
+# L4 drills: real binaries, throwaway PostgreSQL clusters of their own.
+e2e:
+	go test -tags e2e -run E2E -count=1 -timeout 20m -v ./cmd/store

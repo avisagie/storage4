@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 
@@ -126,6 +127,32 @@ func cmdMigrate(ctx context.Context, e *env, c *call) error {
 	if len(res.Applied) == 0 {
 		fmt.Fprintln(e.stdout, "nothing to apply")
 	}
+	return nil
+}
+
+func cmdNewIncarnation(ctx context.Context, e *env, c *call) error {
+	yes := c.flags.Bool("yes", false, "")
+	if _, err := c.parse(0, 0); err != nil {
+		return err
+	}
+	t, err := c.tool()
+	if err != nil {
+		return err
+	}
+	ok, err := e.confirmer(*yes)("This is a step of the failover runbook (docs/failover.md).\n" +
+		"Every node drops its shard leases and seals its open volumes.\n" +
+		"Check first that the old primary is stopped and cannot come back.")
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("not confirmed")
+	}
+	before, after, err := t.NewIncarnation(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(e.stdout, "incarnation %d -> %d\n", before, after)
 	return nil
 }
 

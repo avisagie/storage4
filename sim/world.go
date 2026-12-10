@@ -32,6 +32,9 @@ type Config struct {
 	// Races adds race steps (concurrent requests). Such runs are not
 	// reproducible beyond the barrier and are not hash-checked (docs/sim.md).
 	Races bool
+	// Failovers adds catalogue failover events (docs/sim.md). A separate
+	// switch, so that the traces of the regression seeds stay what they were.
+	Failovers bool
 }
 
 func (c Config) withDefaults() Config {
@@ -216,11 +219,16 @@ func (w *World) Logs() string {
 type simAlarms struct {
 	mu     sync.Mutex
 	raised map[node.AlarmID]int
+	// incarnations counts the times the node saw a new catalogue incarnation.
+	incarnations int
 }
 
-func (a *simAlarms) Raise(id node.AlarmID, _ node.Severity, _ string) {
+func (a *simAlarms) Raise(id node.AlarmID, _ node.Severity, detail string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if detail == "catalogue incarnation changed" {
+		a.incarnations++
+	}
 	if a.raised == nil {
 		a.raised = map[node.AlarmID]int{}
 	}
@@ -294,7 +302,9 @@ type World struct {
 	cat    *mem.Catalogue
 	net    *tmem.Network
 	outage atomic.Bool
-	nodes  []*simNode
+	// incarnation is the last one a failover event gave the catalogue.
+	incarnation int64
+	nodes       []*simNode
 
 	diskMem   map[catalogue.DiskID]*disk.Mem
 	unmounted unmounted
@@ -348,6 +358,7 @@ func New(cfg Config) (*World, error) {
 		sealedLen:     map[catalogue.VolumeID]int64{}}
 	w.net = tmem.New()
 	w.cat = mem.New(w.clk, simMeta, catalogue.Options{NodeTTL: nodeTTL})
+	w.incarnation = simMeta.Incarnation
 	ctx := context.Background()
 	for i := range cfg.Nodes {
 		sn := &simNode{idx: i, name: fmt.Sprintf("n%d", i+1)}

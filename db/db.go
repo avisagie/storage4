@@ -254,6 +254,31 @@ func (t *Tool) Init(ctx context.Context, o InitOptions) (InitResult, error) {
 	return res, err
 }
 
+// NewIncarnation gives the catalogue a new incarnation, the step of the
+// failover runbook (docs/failover.md) that makes every node drop its shard
+// leases and seal its open volumes. The new value is always greater than the
+// old one, so it differs even if this host's clock is behind.
+func (t *Tool) NewIncarnation(ctx context.Context) (before, after int64, err error) {
+	err = t.tx(ctx, false, func(tx *sql.Tx) error {
+		m, ok, err := t.readMeta(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("db: %w", err)
+		}
+		if !ok {
+			return errors.New("db: not initialised")
+		}
+		before, after = m.Incarnation, max(m.Incarnation+1, t.Clock.Now().UnixMilli())
+		if err := t.exec(ctx, tx, "UPDATE catalogue_meta SET incarnation = ?", after); err != nil {
+			return fmt.Errorf("db: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return before, after, nil
+}
+
 // LiveNode is a node with a recent heartbeat, as `status` shows it.
 type LiveNode struct {
 	ID      int

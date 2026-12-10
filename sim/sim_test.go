@@ -26,6 +26,12 @@ func seedStart() uint64 {
 
 func runSeed(t *testing.T, cfg Config) uint64 {
 	t.Helper()
+	return runWorld(t, cfg).Hash()
+}
+
+// runWorld runs one seed and returns the closed world for further checks.
+func runWorld(t *testing.T, cfg Config) *World {
+	t.Helper()
 	w, err := New(cfg)
 	if err != nil {
 		t.Fatalf("seed %d: %v", cfg.Seed, err)
@@ -39,7 +45,7 @@ func runSeed(t *testing.T, cfg Config) uint64 {
 		}
 		t.Fatal(err)
 	}
-	return w.Hash()
+	return w
 }
 
 func TestSeeds(t *testing.T) {
@@ -58,6 +64,21 @@ func TestRacySeeds(t *testing.T) {
 	start := seedStart()
 	for i := range n {
 		runSeed(t, Config{Seed: start + uint64(i), Races: true})
+	}
+}
+
+// TestFailoverSeeds adds catalogue failovers to the other faults: every node
+// drops its leases and the invariants must hold as before.
+func TestFailoverSeeds(t *testing.T) {
+	n := seedCount() / 4
+	start := seedStart()
+	noticed := 0
+	for i := range n {
+		w := runWorld(t, Config{Seed: start + uint64(i), Failovers: true})
+		noticed += w.incarnationsSeen()
+	}
+	if noticed < n {
+		t.Fatalf("nodes noticed a new incarnation only %d times in %d runs", noticed, n)
 	}
 }
 

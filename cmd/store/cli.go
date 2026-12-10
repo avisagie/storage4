@@ -53,6 +53,7 @@ var commands = []command{
 	{"db status", "", "schema version, pending migrations, live nodes", cmdStatus},
 	{"db migrate", "[--dry-run]", "apply pending migrations", cmdMigrate},
 	{"db verify", "", "check migrations and schema", cmdVerify},
+	{"db new-incarnation", "[--yes]", "after a failover: make every node drop its leases (docs/failover.md)", cmdNewIncarnation},
 	{"admin assign-node-id", "NODE-NAME", "give a node its ID", cmdAssignNodeID},
 	{"admin disk add", "DIR", "make an empty directory a disk of the cluster", cmdDiskAdd},
 	{"admin disk list", "", "disks the nodes have registered", cmdDiskList},

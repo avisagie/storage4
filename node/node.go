@@ -765,7 +765,6 @@ func (n *Node) heartbeat(ctx context.Context) error {
 	if m.ClusterID != n.meta.ClusterID || m.Incarnation != n.incarnation {
 		// A failover changed the catalogue's incarnation: every lease and open
 		// volume is suspect. Abandon them; the next lease holder seals.
-		n.d.Alarms.Raise(AlarmShardLeaseLost, Critical, "catalogue incarnation changed")
 		n.incarnation = m.Incarnation
 		n.mu.Lock()
 		for _, sh := range n.shards {
@@ -776,6 +775,9 @@ func (n *Node) heartbeat(ctx context.Context) error {
 			sh.mu.Unlock()
 		}
 		n.mu.Unlock()
+		// Last: each dropped lease raises this ID too, and the operator
+		// following docs/failover.md should see why.
+		n.d.Alarms.Raise(AlarmShardLeaseLost, Critical, "catalogue incarnation changed")
 		return nil
 	}
 	// Leases still valid by our clock when the beat started were unexpired in

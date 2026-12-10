@@ -590,6 +590,39 @@ func (w *World) comeBack(sn *simNode) error {
 }
 
 // Step runs one random step, then checks every invariant.
+// failover is the catalogue part of the failover runbook (docs/failover.md):
+// the catalogue may be away while a standby is promoted, nothing committed is
+// lost, and it has a new incarnation. Nodes learn of the change at their next
+// heartbeat. After an absence they get one maintenance period first, as after
+// any outage, so a lease that ran out is noticed. A failover with no absence
+// leaves requests to reach nodes that have not seen the change.
+func (w *World) failover() {
+	rng := w.subRng(0xfa2)
+	var away time.Duration
+	if rng.IntN(2) == 0 {
+		away = time.Duration(5+rng.IntN(40)) * time.Second
+	}
+	w.note("FAILOVER away=%v", away)
+	w.outage.Store(true)
+	w.advance(away)
+	w.incarnation++
+	w.cat.SetIncarnation(w.incarnation)
+	w.outage.Store(false)
+	if away > 0 {
+		w.advance(nodeTTL / 3)
+	}
+}
+
+// incarnationsSeen is how often any node noticed a failover.
+func (w *World) incarnationsSeen() (n int) {
+	for _, sn := range w.nodes {
+		sn.alarm.mu.Lock()
+		n += sn.alarm.incarnations
+		sn.alarm.mu.Unlock()
+	}
+	return n
+}
+
 func (w *World) Step() error {
 	w.stepNo++
 	if w.cfg.Races && w.rng.IntN(10) == 0 {
@@ -637,6 +670,9 @@ func (w *World) Step() error {
 		if err := w.moveDisk(); err != nil {
 			return err
 		}
+	}
+	if w.cfg.Failovers && w.stepNo > 5 && w.subRng(0xfa1).IntN(30) == 0 {
+		w.failover()
 	}
 	switch p := w.rng.IntN(100); {
 	case p < 40:

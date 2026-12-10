@@ -1,6 +1,6 @@
 # The `store` binary (`cmd/store`), milestone 9
 
-Status: operator commands (9a) and `store node` with the HTTP transport (9b) implemented 2026-12-10. Still to come: the failover runbook and drills (9c).
+Status: operator commands (9a) and `store node` with the HTTP transport (9b) implemented 2026-12-10. The failover runbook is `docs/failover.md`; `store db new-incarnation` is its command. Drills: below (9c).
 
 `cmd/store` is wiring only; what a command does lives in `db/`, `admin/` and `scan/`. `store` without arguments lists the commands.
 
@@ -37,8 +37,12 @@ STORAGE4_DSN=... store node --name n1 --disk /srv/d1 --disk /srv/d2 \
 - `SIGINT` or `SIGTERM` stops cleanly: shards are handed over, open volumes sealed. A node also stops, with exit code 1, when a migration makes the catalogue too new for it.
 - Alarms are logged to standard error. `GET /status` on the internal listener (internal token) returns the raised alarms, counters and gauges as JSON.
 
-**Restarting nodes leaves repair work.** Appends need all replicas, so a volume open while one of its hosts stops is sealed without that replica, which is marked `failed`. After a restart or an upgrade, run `store admin repair` (then `--apply`). Until then the nodes that hold the good copies raise `under-replicated` (checked every 10 minutes; see `/status`).
+**Restarting nodes leaves repair work.** Appends need all replicas, so a volume open while one of its hosts stops is sealed without that replica, which is marked `failed`. After a restart or an upgrade, run `store admin repair` (then `--apply`). In a rolling restart, do so after **each** node, before stopping the next: in a drill, restarting three of four nodes without it left a volume with one good copy. Until then the nodes that hold the good copies raise `under-replicated` (checked every 10 minutes; see `/status`).
 
 ## Scanning
 
 `scan verify DIR...` and `scan rebuild DIR...` run on the host that has the disks. `scan verify --report FILE` writes the report `admin repair --report FILE` reads.
+
+## Drills (L4)
+
+`make e2e` runs real `store` processes against PostgreSQL clusters that the drills create in temporary directories: `kill -9` and repair, clean stop, lost and damaged index files with `scan rebuild`, a full disk, and the failover runbook with a primary and two synchronous standbys. It needs `initdb`, `pg_ctl`, `pg_basebackup` and `psql` on `PATH`; the full-disk drill needs unprivileged user namespaces and is skipped without them. Local processes, not Docker Compose (none in the agent container).

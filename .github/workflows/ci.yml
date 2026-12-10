@@ -1,0 +1,59 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+
+jobs:
+  # Released migrations and golden files are permanent (CLAUDE.md): add a new
+  # file, never change or remove one.
+  permanent-files:
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: No migration or golden file changed or removed
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "no base commit to compare with ($BASE)"; exit 0
+          fi
+          changed=$(git diff --name-status --no-renames --diff-filter=a "$BASE" HEAD -- db/migrations format/testdata)
+          if [ -n "$changed" ]; then
+            echo "permanent files changed:"; echo "$changed"; exit 1
+          fi
+
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
+      # The runner's own PostgreSQL, as a throwaway cluster.
+      - run: ls -d /usr/lib/postgresql/*/bin | tail -1 >> "$GITHUB_PATH"
+      - run: make pg-start
+      - run: make check
+        env:
+          STORAGE4_TEST_PG_DSN: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: ls -d /usr/lib/postgresql/*/bin | tail -1 >> "$GITHUB_PATH"
+      # The full-disk drill mounts a tmpfs in a user namespace.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: make e2e

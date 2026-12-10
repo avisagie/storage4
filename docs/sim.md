@@ -73,7 +73,7 @@ Each production fault path gets a matching event (CLAUDE.md: "new fault type →
 | Disk becomes unreadable / lost | `Faulty` returns errors for every op; or contents wiped | partly (corrupt copy excluded, unreadable newest volume) |
 | Lease expiry while owner is slow | `Clock.Advance` past TTL with the owner frozen (its maintenance loop is not run) | **lease loss with an open volume is milestone 7 work**; the event is added with that fix |
 | Catalogue unavailable | wrapper over `catalogue/mem` returning `ErrUnavailable` for a window | yes (`catalogue-unavailable` alarm) |
-| Catalogue failover | catalogue state rolled back **never** (forbidden); modelled as a window of unavailability only | n/a by design |
+| Catalogue failover (`Config.Failovers`, `TestFailoverSeeds`) | nothing committed is ever rolled back (forbidden); the catalogue is away for 0 to 45 s and returns with a new incarnation | yes (`docs/failover.md`) |
 | Network drop, delay, duplicate, partition, one-way partition | `transport/mem` | with transport (7b) |
 | Slow replica | delay on the disk or transport | with transport |
 | Clock jump between nodes | per-node clock offset (`clock.Fake` per node, advanced by the sim); a node's clock never goes backwards | yes (leases use the injected clock) |
