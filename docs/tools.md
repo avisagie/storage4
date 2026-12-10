@@ -60,6 +60,17 @@ Not changed: on-disk format, HTTP API (`DELETE` was specified), the erasure sema
 
 One path only: **node to node, pulled by the target.** There is no special case for replicas that happen to be local, and no tool that copies between disks it can reach (that was option A, dropped). The replacement goes to a healthy disk, possibly on another host; the broken replica is never repaired in place on a disk that cannot be trusted.
 
+### 5.0 First step: one placement package (`place/`)
+
+Placement lives in `node/place.go` today: `eligibleDisks` (active, on a live node, not suspect, below the fill cutoff) and `placeReplicas` (spread over distinct nodes, power of two choices on fill ratio, then open volumes, then a hash). Both are pure. Before any repair code they move to a new package `place/` that the node and the repair planner both call, so there is one rule and one place to extend it.
+
+- **Request:** the candidate disks, the replicas the volume **already has**, and how many more are wanted. A new volume has none and wants three; a repair has the surviving `ok` replicas and wants the rest, so node spreading works the same way for both.
+- **Filters stay inputs:** the caller says which disks are suspect and which nodes are leaving (the node knows; the planner does not).
+- **Pending repair targets:** the planner adds them to each disk's load (fill and open count) before calling.
+- **Disk or node classes (later, not now):** a field on the candidate disk and a constraint in the request, changed in this package only.
+
+The move changes no behaviour: the random source is consumed in the same order, so the deterministic sim's trace hashes must stay identical (check a set of seeds before and after). `place/` is added to the package layout in `CLAUDE.md`.
+
 ### 5.1 Inputs
 
 A sealed volume needs repair when the catalogue lists fewer than three `ok` replicas, or an `ok` replica is known to be bad. Sources of that knowledge: replicas in state `failed` or `lost` (seal on failure, disk gone), and findings of `scan.Verify` (`missing-file`, `replica-differ`, `bad-header`, `not-sealed`, `seal-mismatch`, `tail` on a sealed volume). Open and sealing volumes are never repaired (CLAUDE.md: seal on failure, never repair).
@@ -77,7 +88,7 @@ Contract test `RepairTargets` runs on mem, SQLite and PostgreSQL.
 
 ### 5.3 Planner (library, `admin/`, no network)
 
-Reads the catalogue only (plus an optional `scan.Report`): for every sealed volume that needs repair it (a) sets the broken replicas to `lost` (`SetReplicaState`, not lease-gated), (b) chooses a target disk and records it with `AddRepairTarget`. Target choice: active disk with free capacity, no replica row of the volume in state `ok`, preferring a node that holds no replica of the volume, then fewest open volumes and least used space (the placement rule of the node, reused). **Pending repair targets count** towards a disk's load and used space, so the work of a lost disk spreads over many target nodes instead of piling onto the emptiest one (parallelism comes only from distinct target nodes). Dry run by default; `--apply` writes. One repair target per missing replica; never more targets than needed to reach three.
+Reads the catalogue only (plus an optional `scan.Report`): for every sealed volume that needs repair it (a) sets the broken replicas to `lost` (`SetReplicaState`, not lease-gated), (b) chooses a target disk and records it with `AddRepairTarget`. Target choice: `place/` (5.0), given the volume's surviving `ok` replicas: active disk on a live node, below the fill cutoff, no `ok` replica of the volume, preferring a node that holds none, then power of two choices on fill ratio. **Pending repair targets count** towards a disk's load and used space, so the work of a lost disk spreads over many target nodes instead of piling onto the emptiest one (parallelism comes only from distinct target nodes). Dry run by default; `--apply` writes. One repair target per missing replica; never more targets than needed to reach three.
 
 ### 5.4 Worker (the target node's tick, pull, like the erase pass)
 
