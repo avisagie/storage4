@@ -77,11 +77,15 @@ Contract test `RepairTargets` runs on mem, SQLite and PostgreSQL.
 
 ### 5.3 Planner (library, `admin/`, no network)
 
-Reads the catalogue only (plus an optional `scan.Report`): for every sealed volume that needs repair it (a) sets the broken replicas to `lost` (`SetReplicaState`, not lease-gated), (b) chooses a target disk and records it with `AddRepairTarget`. Target choice: active disk with free capacity, no replica row of the volume in state `ok`, preferring a node that holds no replica of the volume, then fewest open volumes and least used space (the placement rule of the node, reused). Dry run by default; `--apply` writes. One repair target per missing replica; never more targets than needed to reach three.
+Reads the catalogue only (plus an optional `scan.Report`): for every sealed volume that needs repair it (a) sets the broken replicas to `lost` (`SetReplicaState`, not lease-gated), (b) chooses a target disk and records it with `AddRepairTarget`. Target choice: active disk with free capacity, no replica row of the volume in state `ok`, preferring a node that holds no replica of the volume, then fewest open volumes and least used space (the placement rule of the node, reused). **Pending repair targets count** towards a disk's load and used space, so the work of a lost disk spreads over many target nodes instead of piling onto the emptiest one (parallelism comes only from distinct target nodes). Dry run by default; `--apply` writes. One repair target per missing replica; never more targets than needed to reach three.
 
 ### 5.4 Worker (the target node's tick, pull, like the erase pass)
 
-For each pending repair target on a disk of this node, at most N at a time (default 1, a disk-bandwidth budget):
+**Copies run outside the tick (required).** The tick only notices pending targets and hands one to a separate repair goroutine; a copy can take hours, and one inside the tick would stall heartbeats, lease renewal and the erase pass, costing the node its shards. The goroutine is joined by `Stop` (the copy is cancelled between chunks and restarts later). The sim needs it to be steppable and deterministic (`docs/sim.md` "Determinism"): quiescence must include it, or the sim runs it inline.
+
+**Limits (decided 2026-12-10):** one copy at a time per node; no bytes-per-second cap. Aggregate repair speed is therefore about the number of target nodes times one sequential copy.
+
+For each pending repair target on a disk of this node, one at a time:
 
 1. **Preconditions.** The disk is active and has the free space (committed length plus a margin); otherwise skip, the target stays recorded. The bucket is not deleted. The volume is still sealed and still needs the replica.
 2. **Source.** An `ok` replica, on a live disk, not erase-pending (a copy of a replica that has not applied erasures would restore erased data to an `ok` replica; `AddReplica` would then record the pending erasures, but we avoid creating the work). Order: the usual replica order, then retry on the next source on failure.
@@ -107,7 +111,7 @@ Automatic detection and scheduling (a coordinator is post-MVP, design-notes §9)
 ### 5.8 Gates and open questions
 
 - **Review needed before code:** the new `Repairs` interface and table (catalogue contract), the `readfile` internal verb, and 5.5 if `AddReplica` has to change. None touches lease, handover, epoch, seal, version-ordering, dedup or GC-deletion logic, nor a Permanent item (the on-disk volume format is read, never written differently; the HTTP API of clients is unchanged; the internal verb is not part of it).
-- **Q1:** is one concurrent repair per node a good default?
+- **Q1 (decided 2026-12-10):** one concurrent copy per node, no bandwidth cap, copies outside the tick.
 - **Q2:** should the planner also repair a replica that `Verify` calls bad but the catalogue calls `ok` (it must set it `lost` first), or only replicas the catalogue already calls `failed`/`lost`? Proposal: both, but only with `--apply`, because setting `lost` stops reads from it.
 
 ## 6. 8d admin
