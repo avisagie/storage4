@@ -620,6 +620,22 @@ func (n *Node) Stop(ctx context.Context) error // drain, seal open volumes, rele
 
 **Open:** whether the node owns the HTTP listener, the host mounts `Handler()`, or both (node-to-node transport likely needs its own listener).
 
+## 16. Single-copy mode (planned, noted 2026-12-10, not designed)
+
+We must plan for **replication factor 1**: one copy of every volume, ever, on storage backed by RAID. RAID is then the one redundancy layer (§4), and there is no second copy to read or repair from.
+
+Requirements (human, 2026-12-10):
+
+- A bad record must not prevent reads from being attempted on its volume.
+- Index rebuilding skips records with bad CRCs; those files are **NOT FOUND**. Everything else in the volume stays readable.
+
+What works against this today, to be settled in the design:
+
+- `volume.Scan` ends the valid prefix at the first invalid record, so a rebuilt `.idx`/`.nidx` loses every record after it, and the volume no longer reads as sealed. A bad payload leaves the header (and so the length) usable; a bad header needs a way to find the next record.
+- A replica marked `failed` is never read. With one copy, a seal on failure, recovery or the planner must not take the only copy out of reading.
+- Dropping a bad record from the index can let an **older version** of the name answer instead of NOT FOUND. Where the header still gives the name this can be avoided; where it does not, say what is acceptable.
+- Ack after all replicas fsync, placement, repair and `scan verify` findings all assume three.
+
 ## Open threads
 
 - **Principle: write availability is important** (human, restated 2026-12-06). Prefer a short wait over a failed write, no retry herds, and handover that does not depend on the slowest request. See `docs/handover.md` §12 item 8.  The unfenceable-owner case below is one open instance.

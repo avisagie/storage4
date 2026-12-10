@@ -167,7 +167,7 @@ Not checked: seq gaps (a seq is never reused after a failed append, so gaps are 
 
 **Left open.** A copy interrupted between the rename and `AddReplica` whose target is then withdrawn leaves a file the catalogue does not list (reported as `unknown-volume`); nothing deletes it, and later erasures do not reach it. Findings could later go into the catalogue instead of a file.
 
-## 10. Target only disks a node serves (design, 2026-12-10, not implemented)
+## 10. Target only disks a node serves (design decided 2026-12-10, not implemented)
 
 **Problem.** A node leaves out a disk whose identity file it cannot read at start. The catalogue still says `active` (state is the operator's), so the planner, and the node's placement of new volumes, can pick it. A repair target there is never worked on and never withdrawn until someone marks the disk `gone`.
 
@@ -181,5 +181,4 @@ Not checked: seq gaps (a seq is never reused after a failed append, so gaps are 
 
 **To check when implementing.** The two catalogues give disks and node the same timestamp (contract test); test setups that register disks without a heartbeat would find no candidates; the sim needs an event that takes a disk's identity file away.
 
-**Questions.** (a) Include the per-tick identity read, or only the start-up exclusion? Recommended: include it. (b) Apply the rule to new volumes too? Recommended: yes, one rule in `place/`.
-
+**Decided 2026-12-10:** (a) include the per-tick identity read; (b) the rule applies to new volumes too.
