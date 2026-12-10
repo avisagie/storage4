@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"storage4/catalogue"
-	"storage4/disk"
 	"storage4/format"
 	"storage4/nameindex"
 	"storage4/transport"
@@ -21,11 +20,28 @@ import (
 // errReplicaRemote: a replica on another node refused or failed a verb.
 var errReplicaRemote = errors.New("node: remote replica failed")
 
-// replicaCall sends one replica verb to the node hosting disk.
+// replicaCall sends one replica verb to the node hosting disk and reads the
+// whole answer.
 func (n *Node) replicaCall(ctx context.Context, host catalogue.NodeID, verb string, disk catalogue.DiskID,
 	bucket string, vol uint64, hdr map[string]string, body []byte) (int, []byte, error) {
+	resp, err := n.replicaStream(ctx, host, verb, disk, bucket, vol, hdr, body)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	out, err := io.ReadAll(io.LimitReader(resp.Body, maxRequestBytes*2+1))
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: %s: %w", errReplicaRemote, verb, err)
+	}
+	return resp.Status, out, nil
+}
+
+// replicaStream is replicaCall with the answer's body left to the caller, who
+// must close it.
+func (n *Node) replicaStream(ctx context.Context, host catalogue.NodeID, verb string, disk catalogue.DiskID,
+	bucket string, vol uint64, hdr map[string]string, body []byte) (*transport.Response, error) {
 	if n.d.Transport == nil {
-		return 0, nil, fmt.Errorf("%w: no transport", errReplicaRemote)
+		return nil, fmt.Errorf("%w: no transport", errReplicaRemote)
 	}
 	h := http.Header{}
 	h.Set(hdrDisk, disk.String())
@@ -39,18 +55,13 @@ func (n *Node) replicaCall(ctx context.Context, host catalogue.NodeID, verb stri
 	}
 	resp, err := n.d.Transport.Forward(ctx, host, &transport.Request{Method: http.MethodPost, Path: replicaPrefix + verb, Header: h, Body: body})
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: %s: %w", errReplicaRemote, verb, err)
+		return nil, fmt.Errorf("%w: %s: %w", errReplicaRemote, verb, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
 	if resp.Header.Get(transport.LeavingHeader) != "" {
 		// The host is shutting down: place no new volume on it for a while.
 		n.leavers.mark(host, n.d.Clock.Now().Add(n.cfg.LeaseTTL))
 	}
-	out, err := io.ReadAll(io.LimitReader(resp.Body, maxRequestBytes*2+1))
-	if err != nil {
-		return 0, nil, fmt.Errorf("%w: %s: %w", errReplicaRemote, verb, err)
-	}
-	return resp.Status, out, nil
+	return resp, nil
 }
 
 // remoteStatusError is a replica verb answered with a non-200 status.
@@ -210,42 +221,6 @@ func (r *remoteReplica) slot(int) {} // the host counts its own open replicas
 
 func (r *remoteReplica) suspect(now time.Time) { r.n.suspects.mark(r.id, now) }
 
-// remoteReadHead fetches the raw record and verifies it here exactly as a
-// local read is verified (header, seq, check, name; payload CRC while
-// streaming).
-func (n *Node) remoteReadHead(ctx context.Context, host catalogue.NodeID, id catalogue.DiskID, bucket string, vol uint64,
-	loc volume.Locator, name string) (*volume.Head, func(), error) {
-	// The whole record is held in memory until the caller releases it, so it
-	// is reserved from the request memory budget first (503 when full).
-	reserve := int64(loc.Len)
-	if !n.budget.tryAcquire(reserve) {
-		return nil, nil, errBudget
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			n.budget.release(reserve)
-		}
-	}()
-	status, out, err := n.replicaCall(ctx, host, "readhead", id, bucket, vol, nil, appendLocator(nil, loc))
-	if err != nil {
-		return nil, nil, err
-	}
-	if status != http.StatusOK {
-		return nil, nil, statusErr("readhead", status)
-	}
-	if int64(len(out)) != int64(loc.Len) {
-		return nil, nil, fmt.Errorf("%w: readhead: short record", errReplicaRemote)
-	}
-	h, err := volume.ReadHead(&recordView{off: loc.Off, b: out}, loc, name)
-	if err != nil {
-		return nil, nil, err
-	}
-	ok = true
-	var once sync.Once
-	return h, func() { once.Do(func() { n.budget.release(reserve) }) }, nil
-}
-
 // remoteLookup finds name in a sealed replica on another node through its
 // .nidx; nameindex.ErrNotFound if the volume holds no such record.
 func (n *Node) remoteLookup(ctx context.Context, host catalogue.NodeID, id catalogue.DiskID, bucket string, vol uint64, name string) (volume.Locator, error) {
@@ -284,34 +259,6 @@ func (n *Node) remoteStat(ctx context.Context, host catalogue.NodeID, id catalog
 	}
 	return s, nil
 }
-
-// recordView is a read-only disk.File holding one record at its offset, so the
-// local verification code (volume.ReadHead) runs unchanged on remote bytes.
-type recordView struct {
-	off int64
-	b   []byte
-}
-
-func (v *recordView) ReadAt(p []byte, off int64) (int, error) {
-	if off < v.off || off > v.off+int64(len(v.b)) {
-		return 0, io.EOF
-	}
-	k := copy(p, v.b[off-v.off:])
-	if k < len(p) {
-		return k, io.EOF
-	}
-	return k, nil
-}
-
-var errReadOnly = errors.New("node: read-only record view")
-
-func (v *recordView) WriteAt([]byte, int64) (int, error) { return 0, errReadOnly }
-func (v *recordView) Truncate(int64) error               { return errReadOnly }
-func (v *recordView) Size() (int64, error)               { return v.off + int64(len(v.b)), nil }
-func (v *recordView) Sync() error                        { return nil }
-func (v *recordView) Close() error                       { return nil }
-
-var _ disk.File = (*recordView)(nil)
 
 // suspectDisks remembers remote disks whose replica failed, so placement
 // avoids them for a while (local disks keep their own suspectUntil).

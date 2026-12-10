@@ -113,3 +113,48 @@ func TestReportRunsWithGCDisabledAndIgnoresDeletedBuckets(t *testing.T) {
 		t.Fatal("GC ran although disabled")
 	}
 }
+
+// A sealed volume short of good replicas raises under-replicated, and a new
+// copy on another disk clears it, although the failed one stays listed.
+func TestReportUnderReplicated(t *testing.T) {
+	r := newRigWith(t, 4, Config{GCEvery: time.Minute, DefaultShards: 1}, nil)
+	r.want(r.put("/b/c/a", []byte("x")), 201)
+	r.ticks(t, 12)
+	if gauge(r, "under_replicated") != 0 || r.alarmActive(AlarmUnderReplicated) {
+		t.Fatal("alarm for an open volume with all replicas")
+	}
+	r.stop() // seals
+	r.start()
+	ctx := context.Background()
+	v := r.volumes(t)[0]
+	on := map[catalogue.DiskID]bool{}
+	for _, rp := range v.Replicas {
+		on[rp.Disk] = true
+	}
+	all, err := r.cat.Disks(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spare catalogue.DiskID
+	for _, d := range all {
+		if !on[d.ID] {
+			spare = d.ID
+		}
+	}
+	if err := r.cat.SetReplicaState(ctx, v.ID, v.Replicas[0].Disk, catalogue.ReplicaFailed); err != nil {
+		t.Fatal(err)
+	}
+	r.gcTicks(t, "the alarm", func() bool { return r.alarmActive(AlarmUnderReplicated) })
+	if got := gauge(r, "under_replicated"); got != 1 {
+		t.Fatalf("gauge %d, want the volume counted once", got)
+	}
+	if err := r.cat.AddReplica(ctx, v.ID, spare); err != nil {
+		t.Fatal(err)
+	}
+	r.gcTicks(t, "the alarm to clear", func() bool { return !r.alarmActive(AlarmUnderReplicated) })
+	// A gone disk's replica does not count as good, whatever its state says.
+	if err := r.cat.SetDiskState(ctx, v.Replicas[1].Disk, catalogue.DiskGone); err != nil {
+		t.Fatal(err)
+	}
+	r.gcTicks(t, "the alarm for a gone disk", func() bool { return r.alarmActive(AlarmUnderReplicated) })
+}

@@ -664,8 +664,8 @@ func (n *Node) serveGet(w http.ResponseWriter, r *http.Request, f *found) (done 
 	cur, nxt := make([]byte, 64<<10), make([]byte, 64<<10)
 	k, err := io.ReadFull(body, cur)
 	if !readOK(err) {
-		if errors.Is(err, format.ErrCorrupt) {
-			return false, f.disk
+		if errors.Is(err, format.ErrCorrupt) || errors.Is(err, errReplicaRemote) {
+			return false, f.disk // another replica may serve it
 		}
 		n.readFailed(f)
 		n.d.Logger.Error("reading a payload failed before sending")

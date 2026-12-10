@@ -18,10 +18,11 @@ const (
 	AlarmSealPending          AlarmID = "seal-pending"
 	AlarmMemoryBudget         AlarmID = "memory-budget-exhausted"
 	AlarmDegradedPlacement    AlarmID = "degraded-placement"
-	AlarmUnknownVolumes       AlarmID = "unknown-volumes" // directories or volumes the catalogue does not know (count only)
-	AlarmTrashRestored        AlarmID = "trash-restored"  // a trash entry whose bucket is no longer deleted
-	AlarmGCStuck              AlarmID = "gc-stuck"        // a deleted bucket's files that cannot be moved or purged
-	AlarmRepairFailed         AlarmID = "repair-failed"   // a repair target that keeps failing
+	AlarmUnderReplicated      AlarmID = "under-replicated" // sealed volumes with fewer than three good replicas: run repair (count only)
+	AlarmUnknownVolumes       AlarmID = "unknown-volumes"  // directories or volumes the catalogue does not know (count only)
+	AlarmTrashRestored        AlarmID = "trash-restored"   // a trash entry whose bucket is no longer deleted
+	AlarmGCStuck              AlarmID = "gc-stuck"         // a deleted bucket's files that cannot be moved or purged
+	AlarmRepairFailed         AlarmID = "repair-failed"    // a repair target that keeps failing
 )
 
 // Severity of an alarm.

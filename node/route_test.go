@@ -799,3 +799,16 @@ func TestLateForwardedRequestIsRefused(t *testing.T) {
 		t.Fatalf("forward_expired = %d", n)
 	}
 }
+
+func shardIndex(t *testing.T, c *cluster, bucket, name string) int {
+	t.Helper()
+	b, err := c.cat.GetBucket(context.Background(), bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := names.Shard(name, uint32(b.Shards))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return int(s)
+}

@@ -394,6 +394,8 @@ func New(cfg Config) (*World, error) {
 func (w *World) nodeConfig(sn *simNode) node.Config {
 	return node.Config{NodeName: sn.name, DefaultShards: 2, LeaseTTL: nodeTTL,
 		MinReplicaNodes: 1, // writes go on while the sim has nodes down
+		// Below the larger workload files, so remote reads also stream.
+		RemoteReadChunk: 4 << 10,
 		VolumeMaxSize:   48 << 10, AllowSmallVolumes: true, VolumeIdle: 3 * time.Minute,
 		GCEvery: simGCEvery, TrashRetention: simTrashRetention,
 		// Parallel replica calls make the order of messages, and so of every

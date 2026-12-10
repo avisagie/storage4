@@ -179,6 +179,10 @@ func (n *Node) serveReplica(w http.ResponseWriter, r *http.Request) {
 		replicaFail(w, err)
 		return
 	}
+	if verb == "readhead" && r.Method == http.MethodPost {
+		n.serveRange(w, d, k, bucket, body)
+		return
+	}
 	var out []byte
 	switch {
 	case verb == "create" && r.Method == http.MethodPost:
@@ -191,8 +195,6 @@ func (n *Node) serveReplica(w http.ResponseWriter, r *http.Request) {
 		n.hostClose(k)
 	case verb == "lookup" && r.Method == http.MethodPost:
 		out, err = n.hostLookup(d, k, bucket, body)
-	case verb == "readhead" && r.Method == http.MethodPost:
-		out, err = n.hostReadHead(d, k, bucket, body)
 	case verb == "stat" && r.Method == http.MethodPost:
 		out, err = n.hostStat(d, k, bucket)
 	case verb == "versions" && r.Method == http.MethodPost:
@@ -407,27 +409,35 @@ func (n *Node) hostLookup(d *localDisk, k hostKey, bucket string, body []byte) (
 	return appendLocator(nil, loc), nil
 }
 
-// hostReadHead returns the raw bytes of the record at the locator. The owner
-// verifies them (header, name, payload CRC) exactly as it verifies a local
-// read; the replica host does not interpret them.
-func (n *Node) hostReadHead(d *localDisk, k hostKey, bucket string, body []byte) ([]byte, error) {
+// serveRange is the readhead verb: it streams the bytes of the volume file a
+// locator names (a record, or a part of one) through a small buffer. It
+// verifies nothing; the reader does.
+func (n *Node) serveRange(w http.ResponseWriter, d *localDisk, k hostKey, bucket string, body []byte) {
 	loc, err := decodeLocator(body)
 	if err != nil || loc.Off < 0 || loc.Len == 0 || loc.Len > maxRequestBytes*2 {
-		return nil, errHostBadRequest
+		replicaFail(w, errHostBadRequest)
+		return
 	}
 	f, err := d.fs.OpenFile(volume.Path(bucket, k.vol), 0)
 	if err != nil {
 		if errors.Is(err, disk.ErrNotExist) {
-			return nil, errHostNoVolume
+			err = errHostNoVolume
 		}
-		return nil, err
+		replicaFail(w, err)
+		return
 	}
 	defer f.Close()
-	buf := make([]byte, loc.Len)
-	if _, err := f.ReadAt(buf, loc.Off); err != nil {
-		return nil, err
+	if size, err := f.Size(); err != nil || size < loc.Off+int64(loc.Len) {
+		replicaFail(w, io.ErrUnexpectedEOF)
+		return
 	}
-	return buf, nil
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatUint(uint64(loc.Len), 10))
+	w.WriteHeader(http.StatusOK)
+	src := io.NewSectionReader(f, loc.Off, int64(loc.Len))
+	if k, err := io.CopyBuffer(w, src, make([]byte, 64<<10)); err != nil || k != int64(loc.Len) {
+		panic(http.ErrAbortHandler) // the reader must see a broken transfer
+	}
 }
 
 func (n *Node) hostStat(d *localDisk, k hostKey, bucket string) ([]byte, error) {

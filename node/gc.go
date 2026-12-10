@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -46,6 +47,7 @@ type gcState struct {
 // gcGauges are the last pass's counts, read by Metrics.
 type gcGauges struct {
 	unknownBuckets, trashEntries, trashBytes, restored, unknownVolumes, strayReplicas atomic.Int64
+	underReplicated                                                                   atomic.Int64
 }
 
 func (n *Node) gcPass(ctx context.Context) {
@@ -63,6 +65,14 @@ func (n *Node) gcPass(ctx context.Context) {
 	state := make(map[string]catalogue.BucketState, len(all))
 	for _, b := range all {
 		state[b.Name] = b.State
+	}
+	disks, err := n.d.Catalogue.Disks(ctx)
+	if err != nil {
+		return
+	}
+	short := &shortVolumes{gone: map[catalogue.DiskID]bool{}, found: map[catalogue.VolumeID]bool{}}
+	for _, d := range disks {
+		short.gone[d.ID] = d.State == catalogue.DiskGone
 	}
 	n.gc.last = now
 	n.gc.more = false
@@ -86,7 +96,7 @@ func (n *Node) gcPass(ctx context.Context) {
 			entries, bytes, restored = entries+e, bytes+b, restored+r
 		}
 		// The report is read-only, so it runs also with GC switched off.
-		u, s := n.reportDisk(ctx, d, state)
+		u, s := n.reportDisk(ctx, d, state, short)
 		unknownVols, strays = unknownVols+u, strays+s
 	}
 	for k := range n.gc.stuck {
@@ -107,6 +117,12 @@ func (n *Node) gcPass(ctx context.Context) {
 	n.gcStat.restored.Store(restored)
 	n.gcStat.unknownVolumes.Store(unknownVols)
 	n.gcStat.strayReplicas.Store(strays)
+	n.gcStat.underReplicated.Store(int64(len(short.found)))
+	// A disk that could not be examined must not clear the alarm.
+	if len(short.found) > 0 || !short.incomplete {
+		n.gcAlarm(AlarmUnderReplicated, len(short.found) > 0,
+			fmt.Sprintf("%d sealed volumes with a replica here have fewer than %d good ones: run repair", len(short.found), ReplicaCount))
+	}
 	n.gcAlarm(AlarmUnknownVolumes, unknown+unknownVols > 0, "directories or volume files on a disk that the catalogue does not know")
 	n.gcAlarm(AlarmTrashRestored, restored > 0, "trash entries of buckets that are no longer deleted")
 	n.gcAlarm(AlarmGCStuck, stuck, "files of a deleted bucket cannot be moved or purged")

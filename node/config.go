@@ -98,6 +98,10 @@ type Config struct {
 	// (docs/handover.md §12 item 6). The HTTP transport enforces the wait
 	// (milestone 9).
 	ForwardTimeout time.Duration
+	// RemoteReadChunk is how much of a record the first request of a read
+	// from another node's disk fetches, and so what such a read holds in
+	// memory; a longer record's rest is streamed (default 64 KiB).
+	RemoteReadChunk int64
 	// NidxHandles bounds cached index/volume file handles per disk (default
 	// 64); NidxIdle closes handles unused this long (default 1 min).
 	NidxHandles int
@@ -183,6 +187,12 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.PlaceCutoff < 0 || c.PlaceCutoff > 1 {
 		return c, fmt.Errorf("%w: PlaceCutoff %v not in (0, 1]", ErrConfig, c.PlaceCutoff)
+	}
+	if c.RemoteReadChunk == 0 {
+		c.RemoteReadChunk = 64 << 10
+	}
+	if c.RemoteReadChunk < 0 {
+		return c, fmt.Errorf("%w: negative RemoteReadChunk", ErrConfig)
 	}
 	if c.NidxHandles == 0 {
 		c.NidxHandles = 64

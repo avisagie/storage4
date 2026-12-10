@@ -37,7 +37,7 @@ STORAGE4_DSN=... store node --name n1 --disk /srv/d1 --disk /srv/d2 \
 - `SIGINT` or `SIGTERM` stops cleanly: shards are handed over, open volumes sealed. A node also stops, with exit code 1, when a migration makes the catalogue too new for it.
 - Alarms are logged to standard error. `GET /status` on the internal listener (internal token) returns the raised alarms, counters and gauges as JSON.
 
-**Restarting nodes leaves repair work.** Appends need all replicas, so a volume open while one of its hosts stops is sealed without that replica, which is marked `failed`. After a restart or an upgrade, run `store admin repair` (then `--apply`).
+**Restarting nodes leaves repair work.** Appends need all replicas, so a volume open while one of its hosts stops is sealed without that replica, which is marked `failed`. After a restart or an upgrade, run `store admin repair` (then `--apply`). Until then the nodes that hold the good copies raise `under-replicated` (checked every 10 minutes; see `/status`).
 
 ## Scanning
 

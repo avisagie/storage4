@@ -365,8 +365,9 @@ func TestKnownEmptyFailedCreateDoesNotBlockReads(t *testing.T) {
 	}
 }
 
-// A remote read holds the whole record in memory, so it is reserved from the
-// request memory budget and given back on release.
+// A remote read holds the start of the record in memory (all of this small
+// one), so that is reserved from the request memory budget and given back on
+// release.
 func TestRemoteReadUsesTheMemoryBudget(t *testing.T) {
 	c := newCluster(t, 3)
 	r := c.remote(t, 1, 0x00010000000000f1)
