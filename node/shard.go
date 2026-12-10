@@ -492,7 +492,7 @@ func (sh *shard) openNewLocked(ctx context.Context) (*openVolume, error) {
 	var reps []replica
 	var createErr error
 	for _, pd := range chosen {
-		if d := n.byID[pd.ID]; d != nil {
+		if d := n.local(pd.ID); d != nil {
 			pcg := rand.New(rand.NewPCG(seed1, seed2))
 			w, err := volume.Create(d.fs, hdr, volume.Options{MaxSize: n.cfg.VolumeMaxSize, Rand: pcg.Uint32})
 			if err != nil {
@@ -936,7 +936,7 @@ func (sh *shard) lookupSealed(v catalogue.Volume, name string, excl exclusions) 
 			sawExcluded = true
 			continue
 		}
-		if d := n.byID[rep.Disk]; d != nil {
+		if d := n.local(rep.Disk); d != nil {
 			hit, err := d.store.Lookup(sh.bucket, uint64(v.ID), name)
 			if errors.Is(err, nameindex.ErrNotFound) {
 				return nil, false, nil

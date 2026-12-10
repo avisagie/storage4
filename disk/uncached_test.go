@@ -16,7 +16,7 @@ func TestProbeIdentity(t *testing.T) {
 		if _, err := ProbeIdentity(fsys); !errors.Is(err, ErrNotExist) {
 			t.Fatalf("%s without identity: %v", name, err)
 		}
-		want := Identity{ClusterID: [16]byte{1}, NodeID: 2, DiskID: [16]byte{3}, CreatedUnixNano: 4}
+		want := Identity{ClusterID: [16]byte{1}, DiskID: [16]byte{3}, CreatedUnixNano: 4}
 		if err := WriteIdentity(fsys, want); err != nil {
 			t.Fatal(err)
 		}

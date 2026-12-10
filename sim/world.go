@@ -360,7 +360,7 @@ func New(cfg Config) (*World, error) {
 		sn.id = id
 		for d := range cfg.Disks {
 			m := disk.NewMem(disk.MemOptions{})
-			ident := disk.Identity{ClusterID: simMeta.ClusterID, NodeID: uint16(id), DiskID: [16]byte{byte(i + 1), byte(d + 1)}}
+			ident := disk.Identity{ClusterID: simMeta.ClusterID, DiskID: [16]byte{byte(i + 1), byte(d + 1)}}
 			if err := disk.WriteIdentity(m, ident); err != nil {
 				return nil, err
 			}

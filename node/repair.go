@@ -101,6 +101,9 @@ func (n *Node) repairPass(ctx context.Context) {
 	var pending int64
 	failing := map[repairKey]*repairFailure{}
 	for _, d := range n.disks {
+		if d.moved.Load() {
+			continue
+		}
 		vols, err := n.d.Catalogue.PendingRepairs(ctx, d.id)
 		if err != nil {
 			return

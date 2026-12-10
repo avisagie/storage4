@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"storage4/catalogue"
 	"storage4/disk"
@@ -205,4 +206,139 @@ func TestNoErasureMarkWhileCopying(t *testing.T) {
 	}
 	n.setCopying(repairKey{})
 	eventually(t, "the mark", func() bool { r.ticksAll(t, 1); return pending() == 0 })
+}
+
+// moveDisk takes disk d of node from (its files and identity) to node to,
+// restarting both, as an operator would.
+func (c *cluster) moveDisk(t *testing.T, from, d, to int) catalogue.DiskID {
+	t.Helper()
+	id := c.nodes[from].disks[d].id
+	c.stop(from)
+	c.stop(to)
+	c.clk.Advance(time.Second) // a move takes a moment
+	c.fss[to] = append(c.fss[to], c.fss[from][d])
+	c.fss[from] = slices.Delete(slices.Clone(c.fss[from]), d, d+1)
+	c.start(from)
+	c.start(to)
+	return id
+}
+
+// A disk moved to another node is taken up there, and its data is read through
+// that node.
+func TestDiskMovesToAnotherNode(t *testing.T) {
+	r := newRepairCluster(t)
+	moved := r.v.Replicas[0].Disk
+	from := r.nodeOf(moved)
+	var d int
+	for i, ld := range r.nodes[from].disks {
+		if ld.id == moved {
+			d = i
+		}
+	}
+	r.moveDisk(t, from, d, r.spare)
+	disks, err := r.cat.Disks(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cd := range disks {
+		if cd.ID == moved && cd.Node != r.ids[r.spare] {
+			t.Fatalf("catalogue has the disk on node %d", cd.Node)
+		}
+	}
+	// The other nodes learn where it is now at their next tick.
+	r.ticksAll(t, 2)
+	if !served(t, r.cluster, moved) {
+		t.Fatal("the new node does not serve the disk")
+	}
+	// The other replicas gone, the moved one has to answer.
+	for _, rp := range r.v.Replicas[1:] {
+		for i := range r.nodes {
+			for _, ld := range r.nodes[i].disks {
+				if ld.id == rp.Disk {
+					if err := ld.fs.Remove(r.path()); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+	}
+	for i := range r.nodes {
+		if code, body := r.do(i, http.MethodGet, "/b/a/small", nil); code != http.StatusOK || string(body) != "small" {
+			t.Fatalf("get through node %d: %d %s", i, code, body)
+		}
+	}
+}
+
+// A node whose disk was taken by another one, while it still runs, stops using
+// it and keeps its heartbeat.
+func TestTakenDiskDoesNotStopTheHeartbeat(t *testing.T) {
+	c := newCluster(t, 3)
+	d := c.nodes[0].disks[0]
+	// As if node 2 got the disk while node 1 had left it out for a moment.
+	_, err := c.cat.Heartbeat(context.Background(), catalogue.NodeBeat{ID: c.ids[0], Instance: c.nodes[0].instance,
+		Version: "v", Compat: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.clk.Advance(time.Second)
+	_, err = c.cat.Heartbeat(context.Background(), catalogue.NodeBeat{ID: c.ids[0], Instance: c.nodes[0].instance,
+		Version: "v", Compat: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.cat.RegisterDisk(context.Background(), d.id, c.ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	c.ticksAll(t, 6) // well past the node TTL
+	live, err := c.cat.LiveNodes(context.Background())
+	if err != nil || len(live) != 3 {
+		t.Fatalf("live nodes %v %v", live, err)
+	}
+	if !d.moved.Load() || d.placeable(c.clk.Now()) || c.nodes[0].local(d.id) != nil {
+		t.Fatal("the taken disk is still used")
+	}
+	if !served(t, c, c.nodes[0].disks[1].id) {
+		t.Fatal("the node's other disks are gone too")
+	}
+}
+
+// A disk that its node still serves is not taken: the other node starts
+// without it.
+func TestDiskInUseIsLeftAlone(t *testing.T) {
+	c := newCluster(t, 3)
+	c.ticksAll(t, 1)
+	d := c.nodes[0].disks[0]
+	c.stop(1)
+	c.fss[1] = append(c.fss[1], c.fss[0][0]) // doubly attached
+	c.start(1)
+	if c.nodes[1].byID[d.id] != nil {
+		t.Fatal("took a disk in use")
+	}
+	if !slices.Contains(c.alarms[1].Active(), AlarmDiskExcluded) {
+		t.Fatalf("alarms %v", c.alarms[1].Active())
+	}
+}
+
+// The volume ID counter does not start over on a node whose disks were
+// replaced: the catalogue remembers what it issued.
+func TestCounterSurvivesReplacedDisks(t *testing.T) {
+	r := newRepairCluster(t)
+	owner := int(r.v.ID.Node()) - 1
+	c := r.cluster
+	c.stop(owner)
+	for i := range c.fss[owner] {
+		m := disk.NewMem(disk.MemOptions{})
+		if err := disk.WriteIdentity(m, disk.Identity{ClusterID: testMeta.ClusterID, DiskID: [16]byte{0xee, byte(i)}}); err != nil {
+			t.Fatal(err)
+		}
+		c.fss[owner][i] = m
+	}
+	c.start(owner)
+	id, err := c.nodes[owner].ids.allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id <= r.v.ID {
+		t.Fatalf("volume ID %s issued again (had %s)", id, r.v.ID)
+	}
 }

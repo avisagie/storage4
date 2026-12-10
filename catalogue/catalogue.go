@@ -253,6 +253,10 @@ type Volumes interface {
 	// of the volume ID) that are open or sealing, in any bucket state,
 	// ordered by volume ID: what a restarting node must recover.
 	ListNodeUnsealedVolumes(ctx context.Context, node NodeID) ([]Volume, error)
+	// LastVolumeID returns the highest volume ID registered with node's ID in
+	// it, zero if none, wherever its replicas are now. Volume rows are never
+	// deleted, so it never goes back.
+	LastVolumeID(ctx context.Context, node NodeID) (VolumeID, error)
 	// SetReplicaState is not lease-gated: the owner (seal on failure) and
 	// admin (repair) both use it. ErrVolumeNotFound, ErrReplicaNotFound.
 	SetReplicaState(ctx context.Context, id VolumeID, disk DiskID, s ReplicaState) error
@@ -385,9 +389,12 @@ type Cluster interface {
 	// AssignNodeID gives the node called name its ID. Idempotent per name;
 	// IDs are never reused. name is operator-chosen, 1..128 bytes.
 	AssignNodeID(ctx context.Context, name string) (NodeID, error)
-	// RegisterDisk adds a disk (state active) to a node: ErrNodeNotFound if
-	// the node has no ID, ErrDiskConflict if the disk belongs to another
-	// node. Idempotent for the same pair.
+	// RegisterDisk adds a disk (state active) to a node, or moves a known
+	// disk to it, keeping its state: disks move between nodes. ErrNodeNotFound
+	// if the node has no ID; ErrDiskConflict if the node the disk is
+	// registered to is live and reported it in its last heartbeat (a cloned or
+	// doubly attached disk). A moved disk counts as not reported until its new
+	// node reports it. Idempotent for the same pair.
 	RegisterDisk(ctx context.Context, id DiskID, node NodeID) error
 	// SetDiskState: ErrUnknownDisk; gone is terminal (ErrDiskGone).
 	SetDiskState(ctx context.Context, id DiskID, s DiskState) error

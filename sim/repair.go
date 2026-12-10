@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"time"
 
 	"storage4/admin"
 	"storage4/catalogue"
@@ -261,4 +262,61 @@ func (w *World) remountDisk() error {
 	w.note("DISK REMOUNT disk=%x", w.unmounted.disk[:4])
 	w.unmounted = unmounted{}
 	return nil
+}
+
+// moveDisk is the operator moving a disk to another node: both are stopped
+// cleanly, the disk changes hosts, both start again.
+func (w *World) moveDisk() error {
+	rg := w.subRng(0x4d3)
+	from, to := w.nodes[rg.IntN(len(w.nodes))], w.nodes[rg.IntN(len(w.nodes))]
+	if from == to || from.n == nil || to.n == nil || len(from.mems) < 2 {
+		return nil
+	}
+	i := rg.IntN(len(from.mems))
+	ident, err := w.identOf(from.mems[i])
+	if err != nil {
+		return err
+	}
+	w.note("DISK MOVE disk=%x %s->%s", ident.DiskID[:4], from.name, to.name)
+	for _, sn := range []*simNode{from, to} {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		if err := sn.n.Stop(ctx); err != nil {
+			w.note("  stop error: %v", err)
+		}
+		cancel()
+		sn.n = nil
+		w.drainStale(sn)
+		for _, f := range sn.flts {
+			f.SetInjector(nil)
+		}
+	}
+	to.mems, to.flts = append(to.mems, from.mems[i]), append(to.flts, from.flts[i])
+	from.mems, from.flts = slices.Delete(from.mems, i, i+1), slices.Delete(from.flts, i, i+1)
+	for _, sn := range []*simNode{from, to} {
+		if err := w.restart(sn, false); err != nil {
+			return err
+		}
+		w.quiesce()
+	}
+	disks, err := w.cat.Disks(context.Background())
+	if err != nil {
+		return err
+	}
+	for _, d := range disks {
+		if d.ID == catalogue.DiskID(ident.DiskID) && d.Node != to.id {
+			return fmt.Errorf("disk move: %x is still on node %d", ident.DiskID[:4], d.Node)
+		}
+	}
+	return nil
+}
+
+// identOf reads a disk's identity, putting it back first if it is the one
+// that is unmounted.
+func (w *World) identOf(m *disk.Mem) (disk.Identity, error) {
+	if w.unmounted.disk != (catalogue.DiskID{}) && w.diskMem[w.unmounted.disk] == m {
+		if err := w.remountDisk(); err != nil {
+			return disk.Identity{}, err
+		}
+	}
+	return disk.ReadIdentity(m)
 }

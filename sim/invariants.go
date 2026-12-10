@@ -404,9 +404,9 @@ func (w *World) checkPlacement() error {
 					continue
 				}
 				w.placeChecked[v.ID] = true
-				nodes := map[byte]bool{}
+				nodes := map[*simNode]bool{}
 				for _, r := range v.Replicas {
-					nodes[r.Disk[0]] = true // sim disk IDs start with the node index + 1
+					nodes[w.nodeOfDisk(w.diskMem[r.Disk])] = true
 				}
 				if len(nodes) >= 3 {
 					continue
@@ -441,7 +441,7 @@ func (w *World) waitsForDownNode(v catalogue.Volume) bool {
 	}
 	onDown := false
 	for _, r := range v.Replicas {
-		host := w.nodes[int(r.Disk[0])-1] // sim disk IDs start with node index + 1
+		host := w.nodeOfDisk(w.diskMem[r.Disk])
 		switch {
 		case host == d && r.State == catalogue.ReplicaOK:
 			onDown = true
@@ -459,7 +459,7 @@ func (w *World) waitsForDownNode(v catalogue.Volume) bool {
 // hasLiveReplica reports whether v has a usable replica on a running node.
 func (w *World) hasLiveReplica(v catalogue.Volume) bool {
 	for _, r := range v.Replicas {
-		if r.State == catalogue.ReplicaOK && w.nodes[int(r.Disk[0])-1].n != nil {
+		if r.State == catalogue.ReplicaOK && w.nodeOfDisk(w.diskMem[r.Disk]).n != nil {
 			return true
 		}
 	}
@@ -499,7 +499,8 @@ func (w *World) checkFenced() error {
 			if err != nil {
 				return err
 			}
-			if err := unfenced(b, s, vols, ownerOpen, hosted); err != nil {
+			hostOf := func(d catalogue.DiskID) catalogue.NodeID { return w.nodeOfDisk(w.diskMem[d]).id }
+			if err := unfenced(b, s, vols, ownerOpen, hosted, hostOf); err != nil {
 				return err
 			}
 		}
@@ -509,7 +510,7 @@ func (w *World) checkFenced() error {
 
 // unfenced is the decision of checkFenced for one shard (pure, so the
 // negative test can feed it a missing fence directly).
-func unfenced(bucket string, shard int, vols []catalogue.Volume, ownerOpen map[uint64]bool, hosted map[node.DebugReplica]bool) error {
+func unfenced(bucket string, shard int, vols []catalogue.Volume, ownerOpen map[uint64]bool, hosted map[node.DebugReplica]bool, hostOf func(catalogue.DiskID) catalogue.NodeID) error {
 	writable := map[catalogue.NodeID]uint64{}
 	for _, v := range vols {
 		if v.State == catalogue.VolumeSealed || !ownerOpen[uint64(v.ID)] {
@@ -517,7 +518,7 @@ func unfenced(bucket string, shard int, vols []catalogue.Volume, ownerOpen map[u
 		}
 		all := true
 		for _, r := range v.Replicas {
-			if int(r.Disk[0]) == int(v.ID.Node()) {
+			if hostOf(r.Disk) == v.ID.Node() {
 				continue // on the owner's own disk: open while the owner has it open
 			}
 			if !hosted[node.DebugReplica{Volume: uint64(v.ID), Disk: r.Disk}] {

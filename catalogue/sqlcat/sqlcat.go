@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -694,4 +695,22 @@ func (c *Catalogue) AddReplica(ctx context.Context, id catalogue.VolumeID, disk 
 		_, err = c.exec(ctx, tx, "DELETE FROM repair_targets WHERE volume_id = ? AND disk_id = ?", id.String(), disk.String())
 		return err
 	})
+}
+
+// LastVolumeID: the IDs are fixed-width lower-case hex, so text order is
+// numeric order, and the node's IDs are one range.
+func (c *Catalogue) LastVolumeID(ctx context.Context, node catalogue.NodeID) (catalogue.VolumeID, error) {
+	var last catalogue.VolumeID
+	err := c.tx(ctx, true, func(tx *sql.Tx) error {
+		lo := catalogue.VolumeID(uint64(node) << 48)
+		hi := lo | (1<<48 - 1)
+		var s sql.NullString
+		if err := c.row(ctx, tx, "SELECT max(volume_id) FROM volumes WHERE volume_id >= ? AND volume_id <= ?", lo.String(), hi.String()).Scan(&s); err != nil || !s.Valid {
+			return err
+		}
+		v, err := strconv.ParseUint(s.String, 16, 64)
+		last = catalogue.VolumeID(v)
+		return err
+	})
+	return last, err
 }

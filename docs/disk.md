@@ -30,33 +30,32 @@ Handles from before the crash fail with `ErrCrashed`. Sector size is a parameter
 
 ## Identity file
 
-`storage4.disk` at the root of every disk. A running node reads it again every tick to see that the disk is still there, with O_DIRECT on Linux (`ProbeIdentity`, `docs/tools.md` §10). Plain text, written once by the operator tooling, never overwritten. A node refuses a disk without a valid identity or whose cluster or node ID differs from its configuration.
+`storage4.disk` at the root of every disk. A running node reads it again every tick to see that the disk is still there, with O_DIRECT on Linux (`ProbeIdentity`, `docs/tools.md` §10). Plain text, written once by the operator tooling, never overwritten. A node refuses a disk without a valid identity or of another cluster.
 
 ```
 storage4-disk 1
 cluster_id <32 lower-case hex digits>
-node_id <4 lower-case hex digits>
 disk_id <32 lower-case hex digits>
 created_unix_nano <decimal>
 crc32c <8 lower-case hex digits>
 ```
 
-The CRC-32C (same as `format`) covers every byte before the `crc32c` line. The decoder accepts only this exact canonical form. `node_id` is the 16-bit node part of volume IDs.
+The CRC-32C (same as `format`) covers every byte before the `crc32c` line. The decoder accepts only this exact canonical form. (A `node_id` line was removed on 2026-12-10, before any disk existed: disks move between nodes.)
 
-## Moving disks between nodes (required 2026-12-10; design proposed, not approved or implemented)
+## Moving disks between nodes (decided and implemented 2026-12-10)
 
-Moving a disk to another node is part of operating the store. The rule above that a node refuses a disk naming another node works against it and is to go. Where a disk is belongs in the catalogue, not on the disk.
+Moving a disk to another node is part of operating the store, so the disk does not say which node it is on; the catalogue does.
 
-Proposed:
-1. Drop the `node_id` line from the identity file (still `storage4-disk 1`: no disk exists yet). A node checks cluster ID and disk ID only.
-2. `RegisterDisk` moves the disk to the node presenting it, unless the node it is registered to is live and still reporting it (`docs/tools.md` §10): then `ErrDiskConflict`, which catches a cloned or doubly attached disk.
-3. The volume-ID counter's safety net asks the catalogue for the highest volume ID the node ever used. Today it looks only at volumes on the disks present, so a node whose disks were moved away and replaced could start over.
+- The identity file names the cluster and the disk, no node. A node checks both.
+- `RegisterDisk` at start moves a disk to the node presenting it, unless the node it is registered to is live and reported it in its last heartbeat (`docs/tools.md` §10): then the disk is left out with `disk-excluded` (a cloned or doubly attached disk, or a move faster than the old node's next beat; restart the new node). A stopped node holds no claim; a crashed one loses it after the node TTL.
+- A running node whose disk was taken learns it from the refused heartbeat or its next catalogue read, stops using the disk (`Node.local`) and keeps beating the others.
+- The volume-ID counter's safety net is `LastVolumeID`: the highest ID the catalogue has for the node, wherever the replicas are.
 
-Replicas, erasure and repair targets are recorded per disk and follow it. A move can leave two replicas of a volume on one node; nothing moves them again. The destination node needs a restart to take a disk up.
+Operating it: stop the old node (or unmount the disk), move the disk, add it to the new node's list and (re)start that node. Other nodes find it at their next tick. Replicas, erasure and repair targets are recorded per disk and follow it. A move can leave two replicas of a volume on one node; nothing separates them again.
 
 ## Directory layout (decided 2026-11-05)
 
-A node is configured with a list of directories, normally mount points (tests use temporary directories). Each becomes one `disk.OS` rooted there; the node never mounts anything. At startup every directory must hold a valid identity file whose cluster and node ID match the configuration, and no two directories may share a `disk_id`.
+A node is configured with a list of directories, normally mount points (tests use temporary directories). Each becomes one `disk.OS` rooted there; the node never mounts anything. At startup every directory must hold a valid identity file of the configured cluster, and no two directories may share a `disk_id`.
 
 ```
 <disk root>/

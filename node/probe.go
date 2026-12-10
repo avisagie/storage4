@@ -5,13 +5,15 @@ import (
 	"storage4/disk"
 )
 
-// serves reports whether the disk's identity file can be read from the device
-// now and still names this cluster, node and disk (false for an empty mount
-// point).
+// serves reports whether the disk is still this node's and its identity file
+// can be read from the device now, naming this cluster and disk (false for an
+// empty mount point).
 func (n *Node) serves(d *localDisk) bool {
+	if d.moved.Load() {
+		return false
+	}
 	id, err := disk.ProbeIdentity(d.fs)
-	return err == nil && id.ClusterID == n.meta.ClusterID && catalogue.NodeID(id.NodeID) == n.nodeID &&
-		catalogue.DiskID(id.DiskID) == d.id
+	return err == nil && id.ClusterID == n.meta.ClusterID && catalogue.DiskID(id.DiskID) == d.id
 }
 
 // probeDisks checks every disk and records the result for the next heartbeat

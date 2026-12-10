@@ -288,9 +288,10 @@ func TestFenceCheckFires(t *testing.T) {
 		{Volume: uint64(old.ID), Disk: d(2, 1)}: true, {Volume: uint64(old.ID), Disk: d(3, 1)}: true,
 		{Volume: uint64(newer.ID), Disk: d(1, 2)}: true, {Volume: uint64(newer.ID), Disk: d(3, 2)}: true,
 	}
-	wantErr(t, unfenced("bk0", 0, vols, open, hosted), "invariant 14")
+	hostOf := func(d catalogue.DiskID) catalogue.NodeID { return catalogue.NodeID(d[0]) }
+	wantErr(t, unfenced("bk0", 0, vols, open, hosted, hostOf), "invariant 14")
 	delete(hosted, node.DebugReplica{Volume: uint64(old.ID), Disk: d(3, 1)}) // the fence
-	if err := unfenced("bk0", 0, vols, open, hosted); err != nil {
+	if err := unfenced("bk0", 0, vols, open, hosted, hostOf); err != nil {
 		t.Fatal(err)
 	}
 }

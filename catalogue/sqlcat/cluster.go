@@ -60,10 +60,32 @@ func (c *Catalogue) RegisterDisk(ctx context.Context, id catalogue.DiskID, node 
 		if err := c.row(ctx, tx, "SELECT node_id FROM disks WHERE disk_id = ?", id.String()).Scan(&owner); err != nil {
 			return err
 		}
-		if catalogue.NodeID(owner) != node {
+		if catalogue.NodeID(owner) == node {
+			return nil
+		}
+		// A move. The old node's row is locked first, as its heartbeat does,
+		// so the check below cannot cross one.
+		if err := c.row(ctx, tx, "SELECT 1 FROM nodes WHERE node_id = ?"+c.lockShare(), owner).Scan(&one); err != nil {
+			return err
+		}
+		var now2 int
+		var reported sql.NullInt64
+		if err := c.row(ctx, tx, "SELECT node_id, seen_ms FROM disks WHERE disk_id = ?"+c.lockUpdate(), id.String()).Scan(&now2, &reported); err != nil {
+			return err
+		}
+		if now2 != owner {
+			return catalogue.ErrDiskConflict // moved by another node meanwhile
+		}
+		var beat int64
+		switch err := c.row(ctx, tx, "SELECT seen_ms FROM node_beats WHERE node_id = ?", owner).Scan(&beat); {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return err
+		case c.now()-beat < c.nodeTTL.Milliseconds() && reported.Valid && reported.Int64 >= beat:
 			return catalogue.ErrDiskConflict
 		}
-		return nil
+		_, err := c.exec(ctx, tx, "UPDATE disks SET node_id = ?, open_volumes = 0, seen_ms = NULL WHERE disk_id = ?", int(node), id.String())
+		return err
 	})
 }
 

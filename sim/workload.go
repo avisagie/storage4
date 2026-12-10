@@ -633,6 +633,11 @@ func (w *World) Step() error {
 			return err
 		}
 	}
+	if w.stepNo > 8 && w.subRng(0x4d2).IntN(60) == 0 {
+		if err := w.moveDisk(); err != nil {
+			return err
+		}
+	}
 	switch p := w.rng.IntN(100); {
 	case p < 40:
 		b, name := w.pickName()

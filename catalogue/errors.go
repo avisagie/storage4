@@ -29,7 +29,7 @@ var (
 	ErrNodeIDInUse      = errors.New("catalogue: node ID in use by another live instance")
 	ErrNodeIDsExhausted = errors.New("catalogue: no node IDs left")
 	ErrUnknownDisk      = errors.New("catalogue: unknown disk")
-	ErrDiskConflict     = errors.New("catalogue: disk belongs to another node")
+	ErrDiskConflict     = errors.New("catalogue: disk is in use by another node")
 	ErrDiskUnavailable  = errors.New("catalogue: disk is not active")
 	ErrDiskGone         = errors.New("catalogue: disk is gone")
 )

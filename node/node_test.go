@@ -72,8 +72,7 @@ func newRigWith(t *testing.T, disks int, cfg Config, wrap func(i int, m *disk.Me
 	r := &rig{t: t, clk: clk, alarm: &RecordingAlarms{}, cfg: cfg,
 		cat: newCatalogue(t, clk)}
 	ctx := context.Background()
-	nid, err := r.cat.AssignNodeID(ctx, "n1")
-	if err != nil {
+	if _, err := r.cat.AssignNodeID(ctx, "n1"); err != nil {
 		t.Fatal(err)
 	}
 	for i := range disks {
@@ -84,7 +83,7 @@ func newRigWith(t *testing.T, disks int, cfg Config, wrap func(i int, m *disk.Me
 		} else {
 			r.fss = append(r.fss, m)
 		}
-		id := disk.Identity{ClusterID: testMeta.ClusterID, NodeID: uint16(nid), DiskID: [16]byte{byte(i + 1)}}
+		id := disk.Identity{ClusterID: testMeta.ClusterID, DiskID: [16]byte{byte(i + 1)}}
 		if err := disk.WriteIdentity(m, id); err != nil {
 			t.Fatal(err)
 		}

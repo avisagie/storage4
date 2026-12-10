@@ -774,9 +774,14 @@ func (c *Catalogue) RegisterDisk(ctx context.Context, id catalogue.DiskID, node 
 		return catalogue.ErrNodeNotFound
 	}
 	if d, ok := c.disks[id]; ok {
-		if d.d.Node != node {
+		if d.d.Node == node {
+			return nil
+		}
+		o := c.nodes[d.d.Node]
+		if o.beatSeen != 0 && c.nowMs()-o.beatSeen < c.nodeTTL.Milliseconds() && d.seen >= o.beatSeen {
 			return catalogue.ErrDiskConflict
 		}
+		d.d.Node, d.d.OpenVolumes, d.seen = node, 0, 0
 		return nil
 	}
 	c.disks[id] = &diskRow{d: catalogue.Disk{ID: id, Node: node, State: catalogue.DiskActive}}
@@ -889,4 +894,19 @@ func (c *Catalogue) Disks(ctx context.Context) ([]catalogue.Disk, error) {
 	}
 	slices.SortFunc(out, func(a, b catalogue.Disk) int { return slices.Compare(a.ID[:], b.ID[:]) })
 	return out, nil
+}
+
+func (c *Catalogue) LastVolumeID(ctx context.Context, node catalogue.NodeID) (catalogue.VolumeID, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var last catalogue.VolumeID
+	for id := range c.volumes {
+		if id.Node() == node && id > last {
+			last = id
+		}
+	}
+	return last, nil
 }

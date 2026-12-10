@@ -63,7 +63,7 @@ func newClusterWith(t *testing.T, n int, tweak func(*Config)) *cluster {
 		var flts []*disk.Faulty
 		for d := range 3 {
 			m := disk.NewMem(disk.MemOptions{})
-			if err := disk.WriteIdentity(m, disk.Identity{ClusterID: testMeta.ClusterID, NodeID: uint16(id), DiskID: [16]byte{byte(i + 1), byte(d + 1)}}); err != nil {
+			if err := disk.WriteIdentity(m, disk.Identity{ClusterID: testMeta.ClusterID, DiskID: [16]byte{byte(i + 1), byte(d + 1)}}); err != nil {
 				t.Fatal(err)
 			}
 			f := disk.NewFaulty(m, func() {}, nil)

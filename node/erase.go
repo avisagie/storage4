@@ -154,7 +154,7 @@ func (n *Node) replicaOrder(v catalogue.Volume) []catalogue.Replica {
 		if ab, bb := n.bad.has(a.Disk, v.ID), n.bad.has(b.Disk, v.ID); ab != bb {
 			return bb
 		}
-		return n.byID[a.Disk] != nil && n.byID[b.Disk] == nil
+		return n.local(a.Disk) != nil && n.local(b.Disk) == nil
 	})
 	return reps
 }
@@ -174,7 +174,7 @@ func (n *Node) versionsIn(ctx context.Context, bucket string, v catalogue.Volume
 		return nil, nil
 	}
 	for _, rep := range n.replicaOrder(v) {
-		if d := n.byID[rep.Disk]; d != nil {
+		if d := n.local(rep.Disk); d != nil {
 			// The index says whether the volume has the name at all; only a
 			// volume that has (or had) it is scanned.
 			hit, err := d.store.Lookup(bucket, uint64(v.ID), name)
@@ -255,7 +255,7 @@ func (n *Node) pushErasures(ctx context.Context, bucket string, vols []catalogue
 				continue // no target was created for it
 			}
 			var err error
-			if d := n.byID[rep.Disk]; d != nil {
+			if d := n.local(rep.Disk); d != nil {
 				err = n.applyErasures(d, bucket, uint64(v.ID), vl, rep.State != catalogue.ReplicaOK)
 			} else if host, ok := n.diskHost(ctx, rep.Disk); ok && n.d.Transport != nil {
 				err = n.remoteErase(ctx, host, rep.Disk, bucket, uint64(v.ID), vl, rep.State != catalogue.ReplicaOK)
@@ -363,6 +363,9 @@ func (n *Node) erasePass(ctx context.Context) {
 	var pending int64
 	buckets := map[catalogue.VolumeID]string{}
 	for _, d := range n.disks {
+		if d.moved.Load() {
+			continue // its new node's work
+		}
 		lenient := map[catalogue.VolumeID]bool{}
 		locs, err := n.d.Catalogue.PendingErasures(ctx, d.id, eraseBatch)
 		if err != nil {

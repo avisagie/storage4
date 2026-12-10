@@ -13,7 +13,6 @@ func testIdentity() Identity {
 		id.ClusterID[i] = byte(0xA0 + i)
 		id.DiskID[i] = byte(i)
 	}
-	id.NodeID = 0x0102
 	id.CreatedUnixNano = 1762300000123456789
 	return id
 }
@@ -24,7 +23,6 @@ func TestIdentityRoundTripAndGolden(t *testing.T) {
 	// The format is permanent once disks exist; this literal pins it.
 	want := "storage4-disk 1\n" +
 		"cluster_id a0a1a2a3a4a5a6a7a8a9aaabacadaeaf\n" +
-		"node_id 0102\n" +
 		"disk_id 000102030405060708090a0b0c0d0e0f\n" +
 		"created_unix_nano 1762300000123456789\n"
 	if !strings.HasPrefix(string(enc), want) || !strings.HasPrefix(string(enc[len(want):]), "crc32c ") {
@@ -84,7 +82,7 @@ func TestWriteReadIdentity(t *testing.T) {
 				t.Fatal("mismatch")
 			}
 			other := id
-			other.NodeID++
+			other.CreatedUnixNano++
 			if err := WriteIdentity(fsys, other); !errors.Is(err, ErrExist) {
 				t.Fatalf("overwrite not refused: %v", err)
 			}

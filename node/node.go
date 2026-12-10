@@ -243,13 +243,18 @@ func (n *Node) checkCatalogue(ctx context.Context) error {
 func (n *Node) openDisks(ctx context.Context) error {
 	for i, fsys := range n.d.Disks {
 		id, err := disk.ReadIdentity(fsys)
-		if err != nil || id.ClusterID != n.meta.ClusterID || catalogue.NodeID(id.NodeID) != n.nodeID {
-			n.d.Alarms.Raise(AlarmDiskExcluded, Warning, fmt.Sprintf("disk %d has no valid identity for this cluster and node", i))
+		if err != nil || id.ClusterID != n.meta.ClusterID {
+			n.d.Alarms.Raise(AlarmDiskExcluded, Warning, fmt.Sprintf("disk %d has no valid identity for this cluster", i))
 			n.excludedAtStart++
 			continue
 		}
 		ld := &localDisk{fs: fsys, id: catalogue.DiskID(id.DiskID), state: catalogue.DiskActive}
-		if err := n.d.Catalogue.RegisterDisk(ctx, ld.id, n.nodeID); err != nil {
+		// A disk moved here is taken over, unless its old node still serves it.
+		if err := n.d.Catalogue.RegisterDisk(ctx, ld.id, n.nodeID); errors.Is(err, catalogue.ErrDiskConflict) {
+			n.d.Alarms.Raise(AlarmDiskExcluded, Warning, fmt.Sprintf("disk %d is in use by another node", i))
+			n.excludedAtStart++
+			continue
+		} else if err != nil {
 			return fmt.Errorf("node start: register disk: %w", err)
 		}
 		ld.store = nameindex.NewStore(fsys, nameindex.Options{
@@ -277,6 +282,7 @@ func (n *Node) refreshDiskStates(ctx context.Context) error {
 	n.hostsMu.Unlock()
 	for _, cd := range all {
 		if ld := n.byID[cd.ID]; ld != nil {
+			ld.moved.Store(cd.Node != n.nodeID)
 			ld.mu.Lock()
 			ld.state = cd.State
 			ld.mu.Unlock()
@@ -695,31 +701,49 @@ func (n *Node) tick(ctx context.Context) {
 
 func (n *Node) heartbeat(ctx context.Context) error {
 	// A disk that failed its probe is left out, so that nothing new is aimed
-	// at it (docs/tools.md §10); it comes back when a probe works. The beat
-	// itself does no disk I/O.
-	beats := make([]catalogue.DiskBeat, 0, len(n.disks))
-	for _, d := range n.disks {
-		d.mu.Lock()
-		ok := !d.unserved
-		if ok {
-			beats = append(beats, catalogue.DiskBeat{ID: d.id, OpenVolumes: d.open})
+	// at it (docs/tools.md §10); it comes back when a probe works. So is a
+	// disk that moved to another node. The beat itself does no disk I/O.
+	diskBeats := func() []catalogue.DiskBeat {
+		beats := make([]catalogue.DiskBeat, 0, len(n.disks))
+		failed := false
+		for _, d := range n.disks {
+			if d.moved.Load() {
+				continue
+			}
+			d.mu.Lock()
+			ok := !d.unserved
+			if ok {
+				beats = append(beats, catalogue.DiskBeat{ID: d.id, OpenVolumes: d.open})
+			}
+			d.mu.Unlock()
+			if !ok {
+				failed = true
+				n.d.Alarms.Raise(AlarmDiskExcluded, Warning, fmt.Sprintf("disk %s: identity probe failed or has not returned", d.id))
+			}
 		}
-		d.mu.Unlock()
-		if !ok {
-			n.d.Alarms.Raise(AlarmDiskExcluded, Warning, fmt.Sprintf("disk %s: identity probe failed or has not returned", d.id))
+		if !failed && n.excludedAtStart == 0 {
+			n.d.Alarms.Clear(AlarmDiskExcluded)
 		}
-	}
-	if len(beats) == len(n.disks) && n.excludedAtStart == 0 {
-		n.d.Alarms.Clear(AlarmDiskExcluded)
+		return beats
 	}
 	// The beat also extends every unexpired shard lease of this node in the
 	// catalogue (NodeBeat.LeaseTTL), so the per-shard renewals are only the
 	// fallback. The clock is read before the call, as for any renewal.
 	t0 := n.d.Clock.Now()
-	m, err := n.d.Catalogue.Heartbeat(ctx, catalogue.NodeBeat{
-		ID: n.nodeID, Instance: n.instance, Addr: n.advertisedAddr(),
-		Version: n.cfg.Version, Compat: compatLevel, OwnedVolumes: len(n.openVolumes()),
-		LeaseTTL: n.cfg.LeaseTTL}, beats)
+	beat := func() (catalogue.Meta, error) {
+		return n.d.Catalogue.Heartbeat(ctx, catalogue.NodeBeat{
+			ID: n.nodeID, Instance: n.instance, Addr: n.advertisedAddr(),
+			Version: n.cfg.Version, Compat: compatLevel, OwnedVolumes: len(n.openVolumes()),
+			LeaseTTL: n.cfg.LeaseTTL}, diskBeats())
+	}
+	m, err := beat()
+	if errors.Is(err, catalogue.ErrUnknownDisk) {
+		// Another node took one of our disks: find out which and beat again,
+		// or the whole node would fall silent over it.
+		if err = n.refreshDiskStates(ctx); err == nil {
+			m, err = beat()
+		}
+	}
 	if err != nil {
 		if errors.Is(err, catalogue.ErrUnavailable) {
 			n.d.Alarms.Raise(AlarmCatalogueUnavailable, Critical, "catalogue unreachable")
@@ -886,7 +910,7 @@ func (n *Node) recoverVolume(ctx context.Context, l catalogue.Lease, v catalogue
 		if cr.State != catalogue.ReplicaOK {
 			continue
 		}
-		if d := n.byID[cr.Disk]; d != nil {
+		if d := n.local(cr.Disk); d != nil {
 			f, err := d.fs.OpenFile(volume.Path(v.Bucket, id), 0)
 			if err != nil {
 				st := catalogue.ReplicaFailed
@@ -1133,7 +1157,7 @@ func (n *Node) fenceVolume(ctx context.Context, l catalogue.Lease, v catalogue.V
 	id := uint64(v.ID)
 	fenced := 0
 	for _, cr := range v.Replicas { // every state: a "failed" replica may still be open at its host
-		if n.byID[cr.Disk] != nil {
+		if n.local(cr.Disk) != nil {
 			n.hostClose(hostKey{cr.Disk, id})
 			fenced++
 			continue

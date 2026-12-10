@@ -12,7 +12,7 @@ import (
 // by its own suspectUntil or catalogue state, a remote one by suspects.
 func (n *Node) placementSuspect(now time.Time) func(catalogue.DiskID) bool {
 	return func(id catalogue.DiskID) bool {
-		if d := n.byID[id]; d != nil {
+		if d := n.local(id); d != nil {
 			return !d.placeable(now)
 		}
 		return n.suspects.suspect(id, now)
@@ -52,7 +52,7 @@ func (n *Node) place(ctx context.Context, vol uint64) ([]place.Disk, error) {
 		}
 		cands = place.Eligible(disks, stay, n.cfg.PlaceCutoff, n.placementSuspect(now))
 		for i := range cands {
-			if d := n.byID[cands[i].ID]; d != nil { // our own disks: the live count, not the last heartbeat
+			if d := n.local(cands[i].ID); d != nil { // our own disks: the live count, not the last heartbeat
 				d.mu.Lock()
 				cands[i].Open = d.open
 				d.mu.Unlock()

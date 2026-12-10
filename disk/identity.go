@@ -19,12 +19,12 @@ const identityMagic = "storage4-disk 1"
 // ErrBadIdentity means the identity file exists but is not valid.
 var ErrBadIdentity = errors.New("disk: invalid identity file")
 
-// Identity says whose disk this is. Written once when an operator adds the
-// disk; a node refuses to use a disk whose cluster or node ID does not
-// match its configuration, and refuses a disk without one.
+// Identity says which disk this is and which cluster it belongs to. Written
+// once when an operator adds the disk; a node refuses a disk of another
+// cluster, and a disk without an identity. It names no node: disks move
+// between nodes, and where a disk is lives in the catalogue (docs/disk.md).
 type Identity struct {
 	ClusterID       [16]byte
-	NodeID          uint16 // the node_id part of volume IDs
 	DiskID          [16]byte
 	CreatedUnixNano int64 // informational only
 }
@@ -36,7 +36,6 @@ func EncodeIdentity(id Identity) []byte {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "%s\n", identityMagic)
 	fmt.Fprintf(&b, "cluster_id %s\n", hex.EncodeToString(id.ClusterID[:]))
-	fmt.Fprintf(&b, "node_id %04x\n", id.NodeID)
 	fmt.Fprintf(&b, "disk_id %s\n", hex.EncodeToString(id.DiskID[:]))
 	fmt.Fprintf(&b, "created_unix_nano %d\n", id.CreatedUnixNano)
 	fmt.Fprintf(&b, "crc32c %08x\n", format.CRC(b.Bytes()))
@@ -53,10 +52,10 @@ func DecodeIdentity(data []byte) (Identity, error) {
 		return bad("truncated")
 	}
 	lines := strings.Split(string(data[:len(data)-1]), "\n")
-	if len(lines) != 6 || lines[0] != identityMagic {
+	if len(lines) != 5 || lines[0] != identityMagic {
 		return bad("bad header or line count")
 	}
-	crcLine := lines[5]
+	crcLine := lines[4]
 	body := data[:len(data)-len(crcLine)-1]
 	field := func(i int, key string) (string, bool) {
 		v, ok := strings.CutPrefix(lines[i], key+" ")
@@ -66,24 +65,17 @@ func DecodeIdentity(data []byte) (Identity, error) {
 	if v, ok := field(1, "cluster_id"); !ok || !hexInto(id.ClusterID[:], v) {
 		return bad("cluster_id")
 	}
-	if v, ok := field(2, "node_id"); !ok || len(v) != 4 {
-		return bad("node_id")
-	} else if n, err := strconv.ParseUint(v, 16, 16); err != nil {
-		return bad("node_id")
-	} else {
-		id.NodeID = uint16(n)
-	}
-	if v, ok := field(3, "disk_id"); !ok || !hexInto(id.DiskID[:], v) {
+	if v, ok := field(2, "disk_id"); !ok || !hexInto(id.DiskID[:], v) {
 		return bad("disk_id")
 	}
-	if v, ok := field(4, "created_unix_nano"); !ok {
+	if v, ok := field(3, "created_unix_nano"); !ok {
 		return bad("created_unix_nano")
 	} else if n, err := strconv.ParseInt(v, 10, 64); err != nil {
 		return bad("created_unix_nano")
 	} else {
 		id.CreatedUnixNano = n
 	}
-	v, ok := field(5, "crc32c")
+	v, ok := field(4, "crc32c")
 	if !ok || len(v) != 8 {
 		return bad("crc32c")
 	}

@@ -244,7 +244,7 @@ func (n *Node) replicaTarget(r *http.Request) (*localDisk, hostKey, string, erro
 	if err != nil {
 		return nil, hostKey{}, "", errHostBadRequest
 	}
-	d := n.byID[id]
+	d := n.local(id)
 	if d == nil {
 		return nil, hostKey{}, "", errHostUnknownDisk
 	}

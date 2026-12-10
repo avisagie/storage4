@@ -51,7 +51,7 @@ func newEnv(t *testing.T) *env {
 	for i := byte(1); i <= 3; i++ {
 		must(cat.RegisterDisk(ctx, did(i), node))
 		m := disk.NewMem(disk.MemOptions{})
-		must(disk.WriteIdentity(m, disk.Identity{ClusterID: [16]byte{1}, NodeID: uint16(node), DiskID: did(i)}))
+		must(disk.WriteIdentity(m, disk.Identity{ClusterID: [16]byte{1}, DiskID: did(i)}))
 		e.mems = append(e.mems, m)
 		e.disks = append(e.disks, scan.Disk{ID: did(i), FS: m})
 	}
@@ -302,8 +302,8 @@ func TestReportFile(t *testing.T) {
 func TestWrongDirectoryIsNotExamined(t *testing.T) {
 	for name, ident := range map[string]*disk.Identity{
 		"empty":         nil,
-		"other disk":    {ClusterID: [16]byte{1}, NodeID: 1, DiskID: did(2)},
-		"other cluster": {ClusterID: [16]byte{9}, NodeID: 1, DiskID: did(1)},
+		"other disk":    {ClusterID: [16]byte{1}, DiskID: did(2)},
+		"other cluster": {ClusterID: [16]byte{9}, DiskID: did(1)},
 	} {
 		e := newEnv(t)
 		m := disk.NewMem(disk.MemOptions{})

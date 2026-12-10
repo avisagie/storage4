@@ -157,8 +157,7 @@ func TestRepairSkipsDamagedSource(t *testing.T) {
 // alarm is raised after repeated failure.
 func TestRepairWithoutGoodSource(t *testing.T) {
 	r := newRepairCluster(t)
-	alarms := &RecordingAlarms{}
-	r.nodes[r.spare].d.Alarms = alarms
+	alarms := r.alarms[r.spare]
 	r.corrupt(t, r.v.Replicas[1].Disk)
 	r.corrupt(t, r.v.Replicas[2].Disk)
 	_, target := r.lose(t, 0)

@@ -115,6 +115,8 @@ erasure_targets(volume_id text, seq bigint, disk_id text REFERENCES disks, appli
                 PRIMARY KEY (volume_id, seq, disk_id), FOREIGN KEY (volume_id, seq) REFERENCES erasures)
 ```
 
+`RegisterDisk` also moves a disk between nodes, and `LastVolumeID(node)` gives the ID counter its safety net (2026-12-10, human-approved; `docs/disk.md` "Moving disks between nodes").
+
 `repair_targets(volume_id, disk_id, created_ms)`, primary key `(volume_id, disk_id)`, index on `disk_id`.
 
 Indexes: `volumes(bucket, shard, volume_number DESC)`, `volume_replicas(disk_id)`, `erasure_targets(disk_id) WHERE applied_ms IS NULL` (PostgreSQL partial; SQLite supports it too).

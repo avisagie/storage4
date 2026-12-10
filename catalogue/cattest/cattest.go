@@ -112,6 +112,8 @@ func Run(t *testing.T, f Factory) {
 		"Erasures":              testErasures,
 		"ErasePendingFlag":      testErasePendingFlag,
 		"RepairTargets":         testRepairTargets,
+		"DiskMove":              testDiskMove,
+		"LastVolumeID":          testLastVolumeID,
 		"Cluster":               testCluster,
 		"Heartbeat":             testHeartbeat,
 		"HeartbeatRenewsLeases": testHeartbeatRenewsLeases,
@@ -744,7 +746,6 @@ func testCluster(t *testing.T, f Factory) {
 	e.is(e.c.RegisterDisk(e.ctx, disk(1), 9), catalogue.ErrNodeNotFound)
 	e.must(e.c.RegisterDisk(e.ctx, disk(1), a))
 	e.must(e.c.RegisterDisk(e.ctx, disk(1), a)) // idempotent
-	e.is(e.c.RegisterDisk(e.ctx, disk(1), b), catalogue.ErrDiskConflict)
 	e.must(e.c.RegisterDisk(e.ctx, disk(2), b))
 	ds, err := e.c.Disks(e.ctx)
 	e.must(err)
@@ -1052,5 +1053,75 @@ func testNodeUnsealedVolumes(t *testing.T, f Factory) {
 	}
 	if got, _ = e.c.ListNodeUnsealedVolumes(e.ctx, 3); len(got) != 0 {
 		t.Fatalf("node 3: %+v", got)
+	}
+}
+
+// A disk moves to whichever node registers it, unless its node is live and
+// still reports it.
+func testDiskMove(t *testing.T, f Factory) {
+	e := newEnv(t, f)
+	e.cluster(2)
+	inst := [16]byte{1}
+	beat := func(node catalogue.NodeID, disks ...catalogue.DiskBeat) error {
+		_, err := e.c.Heartbeat(e.ctx, catalogue.NodeBeat{ID: node, Instance: inst, Version: "1.0", Compat: 1}, disks)
+		return err
+	}
+	get := func(id catalogue.DiskID) catalogue.Disk {
+		t.Helper()
+		ds, err := e.c.Disks(e.ctx)
+		e.must(err)
+		for _, d := range ds {
+			if d.ID == id {
+				return d
+			}
+		}
+		t.Fatalf("no disk %s", id)
+		return catalogue.Disk{}
+	}
+	both := []catalogue.DiskBeat{{ID: disk(11), OpenVolumes: 3}, {ID: disk(12)}}
+	e.must(beat(1, both...))
+	e.is(e.c.RegisterDisk(e.ctx, disk(11), 2), catalogue.ErrDiskConflict)
+	e.is(e.c.RegisterDisk(e.ctx, disk(11), 9), catalogue.ErrNodeNotFound)
+	// Left out of the next beat: free to move at once. State goes with it.
+	e.must(e.c.SetDiskState(e.ctx, disk(11), catalogue.DiskReadOnly))
+	e.clk.Advance(time.Second)
+	e.must(beat(1, catalogue.DiskBeat{ID: disk(12)}))
+	e.must(e.c.RegisterDisk(e.ctx, disk(11), 2))
+	e.must(e.c.RegisterDisk(e.ctx, disk(11), 2))
+	if d := get(disk(11)); d.Node != 2 || d.State != catalogue.DiskReadOnly || d.OpenVolumes != 0 || !d.LastSeen.IsZero() {
+		t.Fatalf("moved: %+v", d)
+	}
+	// The old node can no longer report it.
+	e.is(beat(1, catalogue.DiskBeat{ID: disk(11)}), catalogue.ErrUnknownDisk)
+	// A node that has gone quiet holds nothing.
+	e.is(e.c.RegisterDisk(e.ctx, disk(12), 2), catalogue.ErrDiskConflict)
+	e.clk.Advance(nodeTTL)
+	e.must(e.c.RegisterDisk(e.ctx, disk(12), 2))
+	if d := get(disk(12)); d.Node != 2 {
+		t.Fatalf("moved: %+v", d)
+	}
+}
+
+// LastVolumeID is per owning node, wherever the replicas are.
+func testLastVolumeID(t *testing.T, f Factory) {
+	e := newEnv(t, f)
+	e.cluster(2)
+	e.bucket("b", 1)
+	l := e.lease("b", 0, 1)
+	last := func(n catalogue.NodeID) catalogue.VolumeID {
+		t.Helper()
+		v, err := e.c.LastVolumeID(e.ctx, n)
+		e.must(err)
+		return v
+	}
+	if last(1) != 0 {
+		t.Fatal(last(1))
+	}
+	// The highest, not the latest; 0xa sorts above 9 as text too.
+	e.open(l, 9, disk(11))
+	big := e.open(l, 10, disk(21)).ID
+	e.open(l, 2, disk(11))
+	if last(1) != big || last(2) != 0 || last(65535) != 0 {
+		t.Fatalf("last: %s %s %s", last(1), last(2), last(65535))
 	}
 }

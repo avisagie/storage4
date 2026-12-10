@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"storage4/catalogue"
@@ -38,9 +39,21 @@ type localDisk struct {
 	// out of heartbeats and takes nothing new (probe.go).
 	unserved bool
 	probing  bool // a probe is running
+	// moved: the catalogue has the disk on another node. It is then not this
+	// node's to use (Node.local).
+	moved atomic.Bool
 	// suspectUntil: after a replica failed here, no new volume is placed on
 	// the disk until this time (injected clock). Operators decide "gone".
 	suspectUntil time.Time
+}
+
+// local returns this node's disk with the ID, nil if it is not here: unknown,
+// or moved to another node since Start.
+func (n *Node) local(id catalogue.DiskID) *localDisk {
+	if d := n.byID[id]; d != nil && !d.moved.Load() {
+		return d
+	}
+	return nil
 }
 
 // suspectFor is how long a disk is avoided after a replica append failed.
@@ -50,7 +63,7 @@ const suspectFor = 10 * time.Minute
 func (d *localDisk) placeable(now time.Time) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.state == catalogue.DiskActive && !d.unserved && !now.Before(d.suspectUntil)
+	return d.state == catalogue.DiskActive && !d.unserved && !d.moved.Load() && !now.Before(d.suspectUntil)
 }
 
 func (d *localDisk) markSuspect(now time.Time) {
@@ -94,8 +107,10 @@ type idCounter struct {
 }
 
 // loadCounter reads the counter files of all disks, takes the maximum and
-// raises it above every volume ID the catalogue knows for this node's disks
-// (a safety net for lost or damaged counter files).
+// raises it above every volume ID the catalogue has for this node, wherever
+// its replicas are (a safety net for lost or damaged counter files, and for
+// disks that moved away). A disk moved in brings another node's counter with
+// it, which at worst skips IDs.
 func loadCounter(ctx context.Context, node catalogue.NodeID, disks []*localDisk, cat catalogue.Catalogue) (*idCounter, error) {
 	var hi uint64
 	for _, d := range disks {
@@ -107,19 +122,11 @@ func loadCounter(ctx context.Context, node catalogue.NodeID, disks []*localDisk,
 			hi = v
 		}
 	}
-	for _, d := range disks {
-		vols, err := cat.ListDiskVolumes(ctx, d.id)
-		if err != nil {
-			return nil, fmt.Errorf("node counter: %w", err)
-		}
-		for _, v := range vols {
-			if v.ID.Node() == node {
-				if c := uint64(v.ID) & (1<<48 - 1); c > hi {
-					hi = c
-				}
-			}
-		}
+	last, err := cat.LastVolumeID(ctx, node)
+	if err != nil {
+		return nil, fmt.Errorf("node counter: %w", err)
 	}
+	hi = max(hi, uint64(last)&(1<<48-1))
 	return &idCounter{node: node, next: hi + 1, reserved: hi, disks: disks}, nil
 }
 
