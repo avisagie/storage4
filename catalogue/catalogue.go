@@ -279,7 +279,12 @@ type Repairs interface {
 	// PendingRepairs returns the volumes the disk is a repair target of,
 	// ordered by volume ID.
 	PendingRepairs(ctx context.Context, disk DiskID) ([]Volume, error)
-	// CancelRepairTarget withdraws a target. Idempotent.
+	// CancelRepairTarget withdraws a target. A copy may already lie on the
+	// disk, unrecorded, so in the same step the disk becomes a failed replica
+	// of the volume (never read) and every erasure of the volume becomes
+	// pending on it: erasures then reach whatever is there. Not for a gone
+	// disk, nor for one that holds an ok replica. Idempotent: without a target
+	// nothing changes.
 	CancelRepairTarget(ctx context.Context, id VolumeID, disk DiskID) error
 }
 

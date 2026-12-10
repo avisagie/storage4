@@ -668,6 +668,62 @@ func testRepairTargets(t *testing.T, f Factory) {
 	if fmt.Sprint(p) != fmt.Sprint(locs) {
 		t.Fatalf("pending after refill: %v", p)
 	}
+	// A withdrawn target may have left a copy: the disk becomes a failed
+	// replica and every erasure of the volume is pending on it.
+	state := func(v catalogue.VolumeID, d catalogue.DiskID) catalogue.ReplicaState {
+		t.Helper()
+		got, err := e.c.GetVolume(e.ctx, v)
+		e.must(err)
+		for _, r := range got.Replicas {
+			if r.Disk == d {
+				return r.State
+			}
+		}
+		return ""
+	}
+	pendingErasures := func(d catalogue.DiskID) []catalogue.Locator {
+		t.Helper()
+		p, err := e.c.PendingErasures(e.ctx, d, 10)
+		e.must(err)
+		return p
+	}
+	// No target, no change.
+	e.must(e.c.CancelRepairTarget(e.ctx, v2.ID, disk(22)))
+	if s := state(v2.ID, disk(22)); s != "" || len(pendingErasures(disk(22))) != 0 {
+		t.Fatalf("cancel without a target: %q", s)
+	}
+	e.must(e.c.AddRepairTarget(e.ctx, v2.ID, disk(12)))
+	e.must(e.c.CancelRepairTarget(e.ctx, v2.ID, disk(12)))
+	if s := state(v2.ID, disk(12)); s != catalogue.ReplicaFailed || fmt.Sprint(pendingErasures(disk(12))) != fmt.Sprint(locs) {
+		t.Fatalf("cancel: %q, pending %v", s, pendingErasures(disk(12)))
+	}
+	// Also an erasure the disk had applied: it was another file.
+	e.must(e.c.MarkErasureApplied(e.ctx, disk(12), locs))
+	e.must(e.c.AddRepairTarget(e.ctx, v2.ID, disk(12)))
+	e.must(e.c.CancelRepairTarget(e.ctx, v2.ID, disk(12)))
+	if fmt.Sprint(pendingErasures(disk(12))) != fmt.Sprint(locs) {
+		t.Fatalf("pending again: %v", pendingErasures(disk(12)))
+	}
+	// Later erasures reach it too.
+	more := []catalogue.Locator{{Volume: v2.ID, Seq: 2, Check: 8}}
+	e.must(e.c.AddErasures(e.ctx, l, more))
+	if len(pendingErasures(disk(12))) != 2 {
+		t.Fatalf("later erasure: %v", pendingErasures(disk(12)))
+	}
+	// An ok replica stays ok, and a gone disk gets nothing.
+	e.must(e.c.AddRepairTarget(e.ctx, v1.ID, disk(12)))
+	e.must(e.c.SetDiskState(e.ctx, disk(12), catalogue.DiskGone))
+	e.must(e.c.CancelRepairTarget(e.ctx, v1.ID, disk(12)))
+	if s := state(v1.ID, disk(12)); s != "" || len(pending(disk(12))) != 0 {
+		t.Fatalf("gone disk: %q", s)
+	}
+	if s := state(v2.ID, disk(21)); s != catalogue.ReplicaOK {
+		t.Fatalf("disk 21: %q", s)
+	}
+	e.must(e.c.CancelRepairTarget(e.ctx, v2.ID, disk(21)))
+	if s := state(v2.ID, disk(21)); s != catalogue.ReplicaOK {
+		t.Fatalf("an ok replica changed: %q", s)
+	}
 }
 
 func testCluster(t *testing.T, f Factory) {
@@ -772,6 +828,37 @@ func testHeartbeat(t *testing.T, f Factory) {
 	e.must(err)
 	_, err = beat(1, inst1)
 	e.is(err, catalogue.ErrNodeIDInUse) // the old instance is now the intruder
+	// A beat stamps the node and the disks it reports with one time; a disk it
+	// leaves out keeps the older one (placement relies on it, docs/tools.md §10).
+	seen := func() (node, disk11 time.Time) {
+		live, err := e.c.LiveNodes(e.ctx)
+		e.must(err)
+		ds, err := e.c.Disks(e.ctx)
+		e.must(err)
+		for _, n := range live {
+			if n.ID == 1 {
+				node = n.LastSeen
+			}
+		}
+		for _, d := range ds {
+			if d.ID == disk(11) {
+				disk11 = d.LastSeen
+			}
+		}
+		return node, disk11
+	}
+	e.clk.Advance(time.Second)
+	_, err = beat(1, inst2, catalogue.DiskBeat{ID: disk(11)})
+	e.must(err)
+	if n, d := seen(); !n.Equal(d) {
+		t.Fatalf("node %v, reported disk %v", n, d)
+	}
+	e.clk.Advance(time.Second)
+	_, err = beat(1, inst2)
+	e.must(err)
+	if n, d := seen(); !d.Before(n) {
+		t.Fatalf("node %v, left out disk %v", n, d)
+	}
 }
 
 // A heartbeat with LeaseTTL extends the node's unexpired shard leases in one

@@ -190,3 +190,30 @@ func TestPlanReplacesDeadTarget(t *testing.T) {
 		t.Fatal("targets not moved")
 	}
 }
+
+// A node that stops reporting a disk gets no target there, and a pending one
+// moves (docs/tools.md §10).
+func TestPlanAvoidsUnservedDisks(t *testing.T) {
+	e, vols := newEnv(t, 5, 1)
+	e.must(e.cat.SetReplicaState(e.ctx, vols[0], did(1, 1), catalogue.ReplicaLost))
+	first := e.plan(true)[0].Add[0]
+	// The next beats: every node reports both disks, except the target's node.
+	e.clk.Advance(time.Second)
+	for n := 1; n <= 5; n++ {
+		var beats []catalogue.DiskBeat
+		for d := 1; d <= 2; d++ {
+			if did(n, d) != first {
+				beats = append(beats, catalogue.DiskBeat{ID: did(n, d)})
+			}
+		}
+		_, err := e.cat.Heartbeat(e.ctx, catalogue.NodeBeat{ID: catalogue.NodeID(n), Instance: [16]byte{byte(n)}, Version: "v", Compat: 1}, beats)
+		e.must(err)
+	}
+	got := e.plan(true)
+	if len(got) != 1 || !slices.Equal(got[0].Cancel, []catalogue.DiskID{first}) || len(got[0].Add) != 1 || got[0].Add[0] == first {
+		t.Fatalf("%+v", got)
+	}
+	if len(got[0].Lose)+len(got[0].Fail) != 0 {
+		t.Fatalf("an unreported disk is not evidence against a replica: %+v", got)
+	}
+}

@@ -92,7 +92,7 @@ Corollary: this relies on the owner using its **own acked length**, not replica-
 Replaces `placement()` (open-volume count order over local disks).
 
 - **Failure domain = node.** Pick three disks on **three different nodes** when at least three live nodes have eligible disks.
-- **Eligible disk:** catalogue state `active`, node live, not suspect (existing `suspectUntil`), and `used/capacity` below the cutoff (default 85%, `Config.PlaceCutoff`); disks that never reported capacity are eligible with fill 0.
+- **Eligible disk:** catalogue state `active`, node live and reporting the disk in its heartbeat (`docs/tools.md` §10), not suspect (existing `suspectUntil`), and `used/capacity` below the cutoff (default 85%, `Config.PlaceCutoff`); disks that never reported capacity are eligible with fill 0.
 - **Power of two choices per replica:** sample two eligible disks on nodes not yet chosen, take the lower fill ratio, tie-break on fewer open volumes, then on a rendezvous hash for determinism. Inputs are the heartbeat figures (`Disks()`), seconds-stale. Owner locality is not special: the owner's own disks are candidates like any other (design-notes §9).
 - **Fewer than three nodes with eligible disks (decision for you).** Options: (a) `503`, strict; (b) fall back to several disks on one node, in this order of preference: 3 nodes, then 2 nodes with one hosting two, then 1 node with three disks, with an alarm `degraded-placement`. Single-node deployments and today's behaviour need (b). I recommend (b) with the alarm, plus `Config.MinReplicaNodes` (default 1) so an operator can demand more.
 - **Fill ratio vs owner load** stay separate measures (docs/transport.md §8): placement uses disk fill; owner choice uses `OwnedVolumes`.

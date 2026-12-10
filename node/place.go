@@ -33,11 +33,12 @@ func (n *Node) place(ctx context.Context, vol uint64) ([]place.Disk, error) {
 			}
 		}
 	} else {
-		disks, err := n.d.Catalogue.Disks(ctx)
+		// Nodes before disks (place.Served).
+		live, err := n.d.Catalogue.LiveNodes(ctx)
 		if err != nil {
 			return nil, err
 		}
-		live, err := n.d.Catalogue.LiveNodes(ctx)
+		disks, err := n.d.Catalogue.Disks(ctx)
 		if err != nil {
 			return nil, err
 		}

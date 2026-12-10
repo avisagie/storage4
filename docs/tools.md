@@ -167,7 +167,7 @@ Not checked: seq gaps (a seq is never reused after a failed append, so gaps are 
 
 **Left open.** A copy interrupted between the rename and `AddReplica` whose target is then withdrawn leaves a file the catalogue does not list (reported as `unknown-volume`); nothing deletes it, and later erasures do not reach it. Findings could later go into the catalogue instead of a file.
 
-## 10. Target only disks a node serves (design decided 2026-12-10, not implemented)
+## 10. Target only disks a node serves (implemented 2026-12-10)
 
 **Problem.** A node leaves out a disk whose identity file it cannot read at start. The catalogue still says `active` (state is the operator's), so the planner, and the node's placement of new volumes, can pick it. A repair target there is never worked on and never withdrawn until someone marks the disk `gone`.
 
@@ -175,10 +175,21 @@ Not checked: seq gaps (a seq is never reused after a failed append, so gaps are 
 
 **Rule.** In `place.Eligible`: a disk is served if its `LastSeen` is not older than its node's `LastSeen` (`NodeInfo`, already passed in). Not served: not a candidate, for repair and for new volumes alike. The planner also withdraws a pending target on such a disk and places it elsewhere (today it checks only `active` and node live).
 
-**Disks that fail while running.** Today the node keeps beating a disk that died after start. Proposed with it: each tick the node reads the identity file of each disk and leaves a disk out of the beat while that fails, raising `disk-excluded`; it comes back by itself when the read works. Writes and reads there keep failing as they do now (suspect marks, bad copies); this only stops new data being aimed at it. A disk that reads but cannot write is not caught; suspicion covers new volumes, and a repair target there fails with `repair-failed` until the operator marks the disk `readonly` or `gone`.
+**Disks that fail while running.** Each tick the node probes each disk: it reads the identity file from the device (O_DIRECT on Linux, `disk.ProbeIdentity`; no write). While the probe fails, names another disk, or has not returned by the next tick, the disk is left out of the beat and `disk-excluded` is raised; it comes back by itself. Probes run outside the heartbeat, so a hung disk does not silence the node; the beat uses the previous tick's results. Writes and reads there keep failing as they do now (suspect marks, bad copies); this only stops new data being aimed at it. A disk that reads but cannot write is not caught; suspicion covers new volumes, and a repair target there fails with `repair-failed` until the operator marks the disk `readonly` or `gone`.
+
+**A withdrawn target (decided 2026-12-10).** A repair can stop after the copy has its file name and before the catalogue lists it; if the target is then withdrawn, no erasure would ever reach that file (found by sim seed 1591). So `CancelRepairTarget` also records the disk as a `failed` replica (never read) and makes every erasure of the volume pending on it, in the same transaction; not on a `gone` disk, not over an `ok` replica. With no file there, the erase pass marks them done. While a node has a copy in flight it marks nothing done for that volume on that disk, and it reads its target again before copying.
 
 **Not changed.** Nothing is marked `lost` on this evidence, and existing replicas are untouched: a disk left out for a moment must not start a repair. Replacing them stays the operator's `gone`.
 
-**To check when implementing.** The two catalogues give disks and node the same timestamp (contract test); test setups that register disks without a heartbeat would find no candidates; the sim needs an event that takes a disk's identity file away.
+**Read order.** Callers read the nodes before the disks: a heartbeat between the two reads then only makes disks look newer, never left behind.
+
+**On the node itself**, which in single-node mode places without the catalogue and must not wait for a planner run:
+- a disk left out takes no new volume (local flag; its host refuses `create`);
+- no repair copy is written to it (an empty mount point would put it on the parent filesystem);
+- the erase pass no longer counts a `failed` or `lost` replica without a file as applied there: on an unmounted disk the file is only out of sight (a hole in §9).
+
+**Limits.** Filesystem metadata and the drive's own cache may still answer, and a filesystem without O_DIRECT is read through the page cache. Other work in the tick (erase and GC passes) still does disk I/O there and can still be held up by a hung disk. The `disk-excluded` alarm clears when every disk reads again, except for disks left out at start, which need a restart.
+
+**Tests.** Contract `Heartbeat` (one timestamp; a left-out disk falls behind), `place`, `admin`, `node/served_test.go`, sim events `DISK UNMOUNT` / `REMOUNT` (remounted before any node start and at the settle).
 
 **Decided 2026-12-10:** (a) include the per-tick identity read; (b) the rule applies to new volumes too.

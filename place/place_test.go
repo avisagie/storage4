@@ -3,6 +3,7 @@ package place
 import (
 	"math/rand/v2"
 	"testing"
+	"time"
 
 	"storage4/catalogue"
 )
@@ -121,6 +122,24 @@ func TestEligibleDisks(t *testing.T) {
 	live := []catalogue.NodeInfo{{ID: 1}}
 	got := Eligible(disks, live, 0.85, func(id catalogue.DiskID) bool { return id == catalogue.DiskID{6} })
 	if len(got) != 2 || got[0].ID != (catalogue.DiskID{1}) || got[1].ID != (catalogue.DiskID{5}) || got[0].Fill != 0.1 {
+		t.Fatalf("eligible: %+v", got)
+	}
+}
+
+// A disk its node left out of the last heartbeat takes nothing new.
+func TestEligibleOnlyServedDisks(t *testing.T) {
+	beat := time.Unix(1000, 0)
+	active := func(id byte, seen time.Time) catalogue.Disk {
+		return catalogue.Disk{ID: catalogue.DiskID{id}, Node: 1, State: catalogue.DiskActive, LastSeen: seen}
+	}
+	disks := []catalogue.Disk{
+		active(1, beat),
+		active(2, beat.Add(-time.Millisecond)), // left out
+		active(3, time.Time{}),                 // registered, never reported
+		active(4, beat.Add(time.Second)),       // beat again after the nodes were read
+	}
+	got := Eligible(disks, []catalogue.NodeInfo{{ID: 1, LastSeen: beat}}, 0.85, nil)
+	if len(got) != 2 || got[0].ID != (catalogue.DiskID{1}) || got[1].ID != (catalogue.DiskID{4}) {
 		t.Fatalf("eligible: %+v", got)
 	}
 }

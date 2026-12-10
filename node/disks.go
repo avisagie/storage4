@@ -34,6 +34,10 @@ type localDisk struct {
 	mu    sync.Mutex
 	state catalogue.DiskState // from the catalogue, refreshed by the maintenance loop
 	open  int                 // open volumes with a replica here
+	// unserved: the last probe failed or has not returned, so the disk is left
+	// out of heartbeats and takes nothing new (probe.go).
+	unserved bool
+	probing  bool // a probe is running
 	// suspectUntil: after a replica failed here, no new volume is placed on
 	// the disk until this time (injected clock). Operators decide "gone".
 	suspectUntil time.Time
@@ -46,7 +50,7 @@ const suspectFor = 10 * time.Minute
 func (d *localDisk) placeable(now time.Time) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.state == catalogue.DiskActive && !now.Before(d.suspectUntil)
+	return d.state == catalogue.DiskActive && !d.unserved && !now.Before(d.suspectUntil)
 }
 
 func (d *localDisk) markSuspect(now time.Time) {

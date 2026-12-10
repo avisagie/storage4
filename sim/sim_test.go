@@ -84,3 +84,11 @@ func TestSameSeedSameTrace(t *testing.T) {
 func TestRegressionSeed5StuckFailedCreate(t *testing.T) {
 	runSeed(t, Config{Seed: 5})
 }
+
+// Seed 1591 (2026-12-10): a repair copy was interrupted after it got its file
+// name, then its disk was unmounted and the planner withdrew the target. The
+// file stayed unknown to the catalogue, out of reach of erasures. A withdrawn
+// target now becomes a failed replica (docs/tools.md §10).
+func TestSeed1591(t *testing.T) {
+	runSeed(t, Config{Seed: 1591})
+}

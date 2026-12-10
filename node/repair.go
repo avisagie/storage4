@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -153,9 +154,25 @@ func (n *Node) repairOne(ctx context.Context, d *localDisk, v catalogue.Volume) 
 	d.mu.Lock()
 	state := d.state
 	d.mu.Unlock()
-	if state != catalogue.DiskActive || v.State != catalogue.VolumeSealed {
+	// An empty mount point must not receive the copy.
+	if state != catalogue.DiskActive || v.State != catalogue.VolumeSealed || !n.serves(d) {
 		return nil
 	}
+	// From here the erase pass marks nothing done for this volume on this
+	// disk: it could be looking before the copy has its name. And the target
+	// is read again: the list we were given may be old, and copying for a
+	// withdrawn target, or from a source with a new erasure, must not happen.
+	n.setCopying(repairKey{d.id, v.ID})
+	defer n.setCopying(repairKey{})
+	targets, err := n.d.Catalogue.PendingRepairs(ctx, d.id)
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(targets, func(t catalogue.Volume) bool { return t.ID == v.ID })
+	if i < 0 {
+		return nil
+	}
+	v = targets[i]
 	b, err := n.d.Catalogue.GetBucket(ctx, v.Bucket)
 	if err != nil {
 		return err
@@ -202,6 +219,12 @@ func (n *Node) repairOne(ctx context.Context, d *localDisk, v catalogue.Volume) 
 		return err
 	}
 	return last
+}
+
+func (n *Node) setCopying(k repairKey) {
+	n.copyMu.Lock()
+	n.copying = k
+	n.copyMu.Unlock()
 }
 
 var errNoRepairSource = errors.New("node: no usable source replica")

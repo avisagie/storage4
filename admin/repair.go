@@ -51,7 +51,7 @@ type planner struct {
 	disks []catalogue.Disk
 	byID  map[catalogue.DiskID]catalogue.Disk
 	live  []catalogue.NodeInfo
-	alive map[catalogue.NodeID]bool
+	alive map[catalogue.NodeID]catalogue.NodeInfo
 	// damaged and gone: what the reports say about (disk, volume).
 	damaged, gone, differ map[replicaOf]bool
 	targets               map[catalogue.VolumeID][]catalogue.DiskID
@@ -76,7 +76,7 @@ func PlanRepair(ctx context.Context, cat catalogue.Catalogue, opts RepairOptions
 	if opts.PlaceCutoff == 0 {
 		opts.PlaceCutoff = 0.85
 	}
-	p := &planner{cat: cat, opts: opts, byID: map[catalogue.DiskID]catalogue.Disk{}, alive: map[catalogue.NodeID]bool{},
+	p := &planner{cat: cat, opts: opts, byID: map[catalogue.DiskID]catalogue.Disk{}, alive: map[catalogue.NodeID]catalogue.NodeInfo{},
 		damaged: map[replicaOf]bool{}, gone: map[replicaOf]bool{}, differ: map[replicaOf]bool{},
 		targets: map[catalogue.VolumeID][]catalogue.DiskID{}, load: map[catalogue.DiskID]load{}}
 	p.readReports()
@@ -136,14 +136,15 @@ func (p *planner) readReports() {
 
 func (p *planner) readCluster(ctx context.Context) error {
 	var err error
-	if p.disks, err = p.cat.Disks(ctx); err != nil {
-		return err
-	}
+	// Nodes before disks (place.Served).
 	if p.live, err = p.cat.LiveNodes(ctx); err != nil {
 		return err
 	}
+	if p.disks, err = p.cat.Disks(ctx); err != nil {
+		return err
+	}
 	for _, n := range p.live {
-		p.alive[n.ID] = true
+		p.alive[n.ID] = n
 	}
 	for _, d := range p.disks {
 		p.byID[d.ID] = d
@@ -190,7 +191,8 @@ func (p *planner) volume(v catalogue.Volume) (r VolumeRepair, ok bool) {
 	coming := 0
 	for _, id := range p.targets[v.ID] {
 		d := p.byID[id]
-		if d.State != catalogue.DiskActive || !p.alive[d.Node] || len(good)+coming >= place.Replicas {
+		n, up := p.alive[d.Node]
+		if d.State != catalogue.DiskActive || !up || !place.Served(d, n) || len(good)+coming >= place.Replicas {
 			r.Cancel = append(r.Cancel, id)
 			continue
 		}

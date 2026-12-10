@@ -26,17 +26,27 @@ type Disk struct {
 	Open int     // open volumes (and pending repairs) with a replica on it
 }
 
-// Eligible selects the disks that may take a new replica now: active, on a
-// live node, not suspect, and below the fill cutoff. A nil suspect means no
-// disk is suspect.
+// Served reports whether the node includes the disk in its heartbeats: a beat
+// stamps the node and the disks it reports with the same time, so a disk it
+// leaves out falls behind (docs/tools.md §10). Read the nodes before the
+// disks: the other way round, a beat between the two reads would make every
+// disk of that node look left behind.
+func Served(d catalogue.Disk, n catalogue.NodeInfo) bool {
+	return !d.LastSeen.Before(n.LastSeen)
+}
+
+// Eligible selects the disks that may take a new replica now: active, served
+// by a live node, not suspect, and below the fill cutoff. A nil suspect means
+// no disk is suspect.
 func Eligible(disks []catalogue.Disk, live []catalogue.NodeInfo, cutoff float64, suspect func(catalogue.DiskID) bool) []Disk {
-	alive := map[catalogue.NodeID]bool{}
+	alive := map[catalogue.NodeID]catalogue.NodeInfo{}
 	for _, ni := range live {
-		alive[ni.ID] = true
+		alive[ni.ID] = ni
 	}
 	var out []Disk
 	for _, d := range disks {
-		if d.State != catalogue.DiskActive || !alive[d.Node] || (suspect != nil && suspect(d.ID)) {
+		ni, up := alive[d.Node]
+		if d.State != catalogue.DiskActive || !up || !Served(d, ni) || (suspect != nil && suspect(d.ID)) {
 			continue
 		}
 		fill := 0.0

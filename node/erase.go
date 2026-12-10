@@ -395,22 +395,40 @@ func (n *Node) erasePass(ctx context.Context) {
 				}
 			}
 			vl := byVol[vid]
-			err := n.applyErasures(d, bucket, uint64(vid), vl, lenient[vid])
-			// A failed or lost replica without a file has nothing left to
-			// erase (a repair put the replacement elsewhere). If the disk is
-			// refilled, AddReplica makes the erasure pending again.
-			if err != nil && !(lenient[vid] && errors.Is(err, disk.ErrNotExist)) {
-				n.cnt.eraseFailures.Add(1)
-				n.d.Logger.Warn("erase pass: erasure not applied", "volume", fmt.Sprintf("%016x", uint64(vid)), "err", err.Error())
-				continue
-			}
-			if err := n.d.Catalogue.MarkErasureApplied(ctx, d.id, vl); err == nil {
-				n.cnt.erasuresApplied.Add(uint64(len(vl)))
+			if n.eraseOnDisk(ctx, d, bucket, vid, vl, lenient[vid]) {
 				pending -= int64(len(vl))
 			}
 		}
 	}
 	n.erasePending.Store(pending)
+}
+
+// eraseOnDisk applies erasures to one replica and reports whether they are
+// marked done. lenient: the replica is failed or lost.
+func (n *Node) eraseOnDisk(ctx context.Context, d *localDisk, bucket string, vid catalogue.VolumeID, locs []catalogue.Locator, lenient bool) bool {
+	if lenient {
+		// Held until the mark is written, so that no copy starts in between.
+		n.copyMu.Lock()
+		defer n.copyMu.Unlock()
+		if n.copying == (repairKey{d.id, vid}) {
+			return false // see repairOne
+		}
+	}
+	err := n.applyErasures(d, bucket, uint64(vid), locs, lenient)
+	// A failed or lost replica without a file has nothing left to erase (a
+	// repair put the replacement elsewhere). If the disk is refilled,
+	// AddReplica makes the erasure pending again. On an unmounted disk the
+	// file is only out of sight: it stays pending.
+	if err != nil && !(lenient && errors.Is(err, disk.ErrNotExist) && n.serves(d)) {
+		n.cnt.eraseFailures.Add(1)
+		n.d.Logger.Warn("erase pass: erasure not applied", "volume", fmt.Sprintf("%016x", uint64(vid)), "err", err.Error())
+		return false
+	}
+	if err := n.d.Catalogue.MarkErasureApplied(ctx, d.id, locs); err != nil {
+		return false
+	}
+	n.cnt.erasuresApplied.Add(uint64(len(locs)))
+	return true
 }
 
 // ---- replica verbs ----

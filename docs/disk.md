@@ -30,7 +30,7 @@ Handles from before the crash fail with `ErrCrashed`. Sector size is a parameter
 
 ## Identity file
 
-`storage4.disk` at the root of every disk. Plain text, written once by the operator tooling, never overwritten. A node refuses a disk without a valid identity or whose cluster or node ID differs from its configuration.
+`storage4.disk` at the root of every disk. A running node reads it again every tick to see that the disk is still there, with O_DIRECT on Linux (`ProbeIdentity`, `docs/tools.md` §10). Plain text, written once by the operator tooling, never overwritten. A node refuses a disk without a valid identity or whose cluster or node ID differs from its configuration.
 
 ```
 storage4-disk 1

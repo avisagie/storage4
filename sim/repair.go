@@ -74,7 +74,7 @@ func (w *World) loseReplica() error {
 		var good []catalogue.DiskID
 		for _, r := range v.Replicas {
 			// On a live node: the operator's scan only sees those.
-			if r.State == catalogue.ReplicaOK && w.nodeOfDisk(w.diskMem[r.Disk]).n != nil && w.intact(r.Disk, v) {
+			if r.State == catalogue.ReplicaOK && w.nodeOfDisk(w.diskMem[r.Disk]).n != nil && r.Disk != w.unmounted.disk && w.intact(r.Disk, v) {
 				good = append(good, r.Disk)
 			}
 		}
@@ -213,4 +213,52 @@ func (w *World) settleRepair() error {
 		}
 	}
 	return errors.New("repair: not finished after the settle: " + missing.Error())
+}
+
+// unmounted is the one disk whose identity file is gone, as when its mount
+// disappears under a running node (docs/tools.md §10).
+type unmounted struct {
+	disk  catalogue.DiskID
+	ident disk.Identity
+}
+
+// unmountDisk takes the identity file of a live node's disk away, or puts back
+// the one that is away.
+func (w *World) unmountDisk() error {
+	if w.unmounted.disk != (catalogue.DiskID{}) {
+		return w.remountDisk()
+	}
+	rg := w.subRng(0x4d1)
+	sn := w.nodes[rg.IntN(len(w.nodes))]
+	if sn.n == nil {
+		return nil
+	}
+	m := sn.mems[rg.IntN(len(sn.mems))]
+	ident, err := disk.ReadIdentity(m)
+	if err != nil {
+		return err
+	}
+	if err := m.Remove(disk.IdentityFile); err != nil {
+		return err
+	}
+	if err := m.SyncDir("."); err != nil {
+		return err
+	}
+	w.unmounted = unmounted{catalogue.DiskID(ident.DiskID), ident}
+	w.note("DISK UNMOUNT disk=%x", ident.DiskID[:4])
+	return nil
+}
+
+// remountDisk puts the identity file back. It is done before any node starts:
+// a disk missing at start stays out until the next one.
+func (w *World) remountDisk() error {
+	if w.unmounted.disk == (catalogue.DiskID{}) {
+		return nil
+	}
+	if err := disk.WriteIdentity(w.diskMem[w.unmounted.disk], w.unmounted.ident); err != nil {
+		return err
+	}
+	w.note("DISK REMOUNT disk=%x", w.unmounted.disk[:4])
+	w.unmounted = unmounted{}
+	return nil
 }

@@ -64,6 +64,9 @@ type Config struct {
 	// happen at a time; in production a long copy would cost the node its
 	// shard leases.
 	InlineRepair bool
+	// InlineProbe runs the disk probes inside the tick, for the same reason
+	// and with the same caveat: a hung disk would then stop the heartbeats.
+	InlineProbe bool
 	// GCEvery is the period of the GC pass over the local disks (default
 	// 10 min); TrashRetention is how long the files of a deleted bucket stay
 	// in the disk's .trash before they are purged (default 24 h; negative:

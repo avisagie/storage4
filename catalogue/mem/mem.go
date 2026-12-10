@@ -599,7 +599,20 @@ func (c *Catalogue) CancelRepairTarget(ctx context.Context, id catalogue.VolumeI
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.repairs[repairKey{id, disk}] {
+		return nil
+	}
 	delete(c.repairs, repairKey{id, disk})
+	r := c.volumes[id]
+	if c.disks[disk].d.State == catalogue.DiskGone || r.replicas[disk] == catalogue.ReplicaOK {
+		return nil
+	}
+	r.replicas[disk] = catalogue.ReplicaFailed
+	for e := range c.erasures {
+		if e.vol == id {
+			c.targets[targetKey{e, disk}] = 0
+		}
+	}
 	return nil
 }
 

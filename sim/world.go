@@ -296,7 +296,8 @@ type World struct {
 	outage atomic.Bool
 	nodes  []*simNode
 
-	diskMem map[catalogue.DiskID]*disk.Mem
+	diskMem   map[catalogue.DiskID]*disk.Mem
+	unmounted unmounted
 
 	buckets []string
 	deleted map[string]deletion   // buckets deleted so far (docs/reconcile.md §6)
@@ -398,11 +399,14 @@ func (w *World) nodeConfig(sn *simNode) node.Config {
 		// injected fault, depend on goroutine scheduling. Race steps keep them
 		// parallel (they are not reproducible anyway).
 		SerialReplicaCalls: !w.cfg.Races,
-		// A repair goroutine would be work quiesce cannot see.
-		InlineRepair: true}
+		// A repair or probe goroutine would be work quiesce cannot see.
+		InlineRepair: true, InlineProbe: true}
 }
 
 func (w *World) startNode(sn *simNode) error {
+	if err := w.remountDisk(); err != nil {
+		return err
+	}
 	sn.start++
 	sn.cat.dead.Store(false)
 	sn.cat.cut.Store(false)

@@ -52,7 +52,41 @@ func (c *Catalogue) PendingRepairs(ctx context.Context, disk catalogue.DiskID) (
 
 func (c *Catalogue) CancelRepairTarget(ctx context.Context, id catalogue.VolumeID, disk catalogue.DiskID) error {
 	return c.tx(ctx, false, func(tx *sql.Tx) error {
-		_, err := c.exec(ctx, tx, "DELETE FROM repair_targets WHERE volume_id = ? AND disk_id = ?", id.String(), disk.String())
+		// The volume row lock orders this against AddReplica and AddErasures.
+		var one int
+		if err := c.row(ctx, tx, "SELECT 1 FROM volumes WHERE volume_id = ?"+c.lockUpdate(), id.String()).Scan(&one); errors.Is(err, sql.ErrNoRows) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		n, err := c.exec(ctx, tx, "DELETE FROM repair_targets WHERE volume_id = ? AND disk_id = ?", id.String(), disk.String())
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+		var dstate string
+		if err := c.row(ctx, tx, "SELECT state FROM disks WHERE disk_id = ?", disk.String()).Scan(&dstate); err != nil {
+			return err
+		}
+		if dstate == string(catalogue.DiskGone) {
+			return nil
+		}
+		var rstate string
+		if err := c.row(ctx, tx, "SELECT state FROM volume_replicas WHERE volume_id = ? AND disk_id = ?", id.String(), disk.String()).Scan(&rstate); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if rstate == string(catalogue.ReplicaOK) {
+			return nil
+		}
+		if _, err := c.exec(ctx, tx, `INSERT INTO volume_replicas (volume_id, disk_id, state) VALUES (?, ?, 'failed')
+			ON CONFLICT (volume_id, disk_id) DO UPDATE SET state = 'failed'`, id.String(), disk.String()); err != nil {
+			return err
+		}
+		_, err = c.exec(ctx, tx, `INSERT INTO erasure_targets (volume_id, seq, disk_id)
+			SELECT volume_id, seq, ? FROM erasures WHERE volume_id = ?
+			ON CONFLICT (volume_id, seq, disk_id) DO UPDATE SET applied_ms = NULL`, disk.String(), id.String())
 		return err
 	})
 }

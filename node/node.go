@@ -122,11 +122,16 @@ type Node struct {
 	// the last erase pass (a lower bound: the pass reads a bounded batch).
 	erasePending atomic.Int64
 	// Repair (repair.go). repairFailed belongs to the one running repair pass.
-	repairing     atomic.Bool
-	repairPending atomic.Int64
-	repairFailed  map[repairKey]*repairFailure
-	relMu         sync.Mutex
-	unreleased    map[shardKey]catalogue.Lease
+	// excludedAtStart: disks Start left out; their alarm stays until a restart.
+	excludedAtStart int
+	repairing       atomic.Bool
+	repairPending   atomic.Int64
+	repairFailed    map[repairKey]*repairFailure
+	// copying is the repair copy in flight (zero: none), see repair.go.
+	copyMu     sync.Mutex
+	copying    repairKey
+	relMu      sync.Mutex
+	unreleased map[shardKey]catalogue.Lease
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -240,6 +245,7 @@ func (n *Node) openDisks(ctx context.Context) error {
 		id, err := disk.ReadIdentity(fsys)
 		if err != nil || id.ClusterID != n.meta.ClusterID || catalogue.NodeID(id.NodeID) != n.nodeID {
 			n.d.Alarms.Raise(AlarmDiskExcluded, Warning, fmt.Sprintf("disk %d has no valid identity for this cluster and node", i))
+			n.excludedAtStart++
 			continue
 		}
 		ld := &localDisk{fs: fsys, id: catalogue.DiskID(id.DiskID), state: catalogue.DiskActive}
@@ -645,6 +651,7 @@ func (n *Node) tick(ctx context.Context) {
 	if err := n.heartbeat(ctx); err != nil {
 		n.d.Logger.Warn("heartbeat failed", "err", err)
 	}
+	n.probeDisks()         // for the next beat
 	if !n.leaving.Load() { // a leaving node takes no lease back
 		n.retryDeferred(ctx)
 		n.sweepOrphans(ctx)
@@ -687,11 +694,23 @@ func (n *Node) tick(ctx context.Context) {
 }
 
 func (n *Node) heartbeat(ctx context.Context) error {
+	// A disk that failed its probe is left out, so that nothing new is aimed
+	// at it (docs/tools.md §10); it comes back when a probe works. The beat
+	// itself does no disk I/O.
 	beats := make([]catalogue.DiskBeat, 0, len(n.disks))
 	for _, d := range n.disks {
 		d.mu.Lock()
-		beats = append(beats, catalogue.DiskBeat{ID: d.id, OpenVolumes: d.open})
+		ok := !d.unserved
+		if ok {
+			beats = append(beats, catalogue.DiskBeat{ID: d.id, OpenVolumes: d.open})
+		}
 		d.mu.Unlock()
+		if !ok {
+			n.d.Alarms.Raise(AlarmDiskExcluded, Warning, fmt.Sprintf("disk %s: identity probe failed or has not returned", d.id))
+		}
+	}
+	if len(beats) == len(n.disks) && n.excludedAtStart == 0 {
+		n.d.Alarms.Clear(AlarmDiskExcluded)
 	}
 	// The beat also extends every unexpired shard lease of this node in the
 	// catalogue (NodeBeat.LeaseTTL), so the per-shard renewals are only the

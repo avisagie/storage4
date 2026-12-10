@@ -628,6 +628,11 @@ func (w *World) Step() error {
 			return err
 		}
 	}
+	if w.stepNo > 8 && w.subRng(0x4d0).IntN(40) == 0 {
+		if err := w.unmountDisk(); err != nil {
+			return err
+		}
+	}
 	switch p := w.rng.IntN(100); {
 	case p < 40:
 		b, name := w.pickName()
@@ -711,6 +716,9 @@ func (w *World) Run() error {
 		w.deliverParked() // late messages arrive after everything else
 	}
 	w.note("SETTLE")
+	if err := w.remountDisk(); err != nil {
+		return fail(err)
+	}
 	w.advance(nodeTTL)
 	// A node that is still down stays down. Nobody reads anything now: the
 	// nodes' own sweep must take over its shards (invariant 13,

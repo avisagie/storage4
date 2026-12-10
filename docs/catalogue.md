@@ -34,7 +34,7 @@ The Go interface in `catalogue/catalogue.go` is the source of truth (every metho
 | `Buckets` | `CreateBucket` (idempotent; conflict on different S; deleted refuses), `GetBucket`, `DeleteBucket` (also clears the bucket's shard leases), `ListBuckets` |
 | `Leases` | `AcquireShard`, `RenewShard`, `ReleaseShard`, `ShardOwner` |
 | `Volumes` | `OpenVolume(lease, OpenParams)`, `BeginSeal`, `FinishSeal`, `GetVolume`, `ListShardVolumes` (newest volume number first), `ListDiskVolumes`, `ListNodeUnsealedVolumes` (open or sealing volumes owned by a node, by volume ID; added 2026-12-03, human-approved), `SetReplicaState`, `AddReplica` |
-| `Repairs` | `AddRepairTarget`, `PendingRepairs`, `CancelRepairTarget` (added 2026-12-10, human-approved; `docs/tools.md` §5) |
+| `Repairs` | `AddRepairTarget`, `PendingRepairs`, `CancelRepairTarget` (added 2026-12-10, human-approved; `docs/tools.md` §5; a withdrawn target becomes a `failed` replica with the volume's erasures pending, §10) |
 | `Erasures` | `AddErasures`, `ShardErasures`, `PendingErasures`, `MarkErasureApplied`, `ListErasures` (paged export) |
 | `Cluster` | `AssignNodeID`, `RegisterDisk`, `SetDiskState`, `Heartbeat` (with `NodeBeat.LeaseTTL > 0` it also extends the node's unexpired shard leases to now + LeaseTTL, in the same transaction; never shortens, never revives an expired lease, nothing extended when the beat is refused; 7d step 6), `Goodbye` (clean shutdown frees the node ID at once; added 2026-11-05), `LiveNodes`, `Disks` |
 

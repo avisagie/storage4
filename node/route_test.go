@@ -37,6 +37,7 @@ type cluster struct {
 	// cat); swapping it on a running node would race its goroutines.
 	catFor map[int]catalogue.Catalogue
 	tweak  func(*Config) // applied to every node's config at start
+	alarms []*RecordingAlarms
 }
 
 // newCluster starts n nodes with the background takeover sweep off: these
@@ -71,6 +72,7 @@ func newClusterWith(t *testing.T, n int, tweak func(*Config)) *cluster {
 		c.fss = append(c.fss, fss)
 		c.flts = append(c.flts, flts)
 		c.nodes = append(c.nodes, nil)
+		c.alarms = append(c.alarms, &RecordingAlarms{})
 	}
 	for i := range n {
 		c.start(i)
@@ -94,7 +96,7 @@ func (c *cluster) start(i int) {
 		cat = o
 	}
 	n, err := Start(context.Background(), cfg, Deps{Clock: c.clk, Rand: rand.NewChaCha8([32]byte{byte(i), 7}),
-		Disks: c.fss[i], Catalogue: cat, Transport: c.net.Endpoint(c.ids[i])})
+		Disks: c.fss[i], Catalogue: cat, Transport: c.net.Endpoint(c.ids[i]), Alarms: c.alarms[i]})
 	if err != nil {
 		c.t.Fatal(err)
 	}
