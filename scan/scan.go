@@ -44,6 +44,8 @@ const (
 	KindSealMismatch  Kind = "seal-mismatch"  // seal length or record count differs from the catalogue
 	KindTail          Kind = "tail"           // bytes after the valid prefix of a sealed replica
 	KindReplicaDiffer Kind = "replica-differ" // two replicas of a sealed volume differ (beyond erasures)
+	KindReadError     Kind = "read-error"     // a replica file or bucket directory cannot be read
+	KindBadDisk       Kind = "bad-disk"       // the disk was not examined: no identity file, another disk's or cluster's, or its root cannot be read
 
 	// Repairable by Rebuild.
 	KindIdxStale  Kind = "idx-stale"  // .idx of a sealed volume missing, undecodable or stale
@@ -139,6 +141,10 @@ func Verify(ctx context.Context, cat catalogue.Catalogue, disks []Disk) (*Report
 	for _, b := range buckets {
 		state[b.Name] = b.State
 	}
+	meta, err := cat.Meta(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("scan verify: %w", err)
+	}
 	rep := &Report{}
 	looks := map[volKey][]*look{}
 	cvol := map[volKey]catalogue.Volume{}
@@ -146,7 +152,14 @@ func Verify(ctx context.Context, cat catalogue.Catalogue, disks []Disk) (*Report
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := verifyDisk(ctx, cat, d, state, rep, looks, cvol); err != nil {
+		// An empty mount point or the wrong directory would otherwise read as
+		// a disk that lost every file.
+		root, why := openDisk(d, meta.ClusterID)
+		if why != "" {
+			rep.Findings = append(rep.Findings, Finding{Kind: KindBadDisk, Disk: d.ID, Detail: why})
+			continue
+		}
+		if err := verifyDisk(ctx, cat, d, root, state, rep, looks, cvol); err != nil {
 			return nil, err
 		}
 	}
@@ -154,19 +167,42 @@ func Verify(ctx context.Context, cat catalogue.Catalogue, disks []Disk) (*Report
 	for k := range looks {
 		keys = append(keys, k)
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].bucket != keys[j].bucket {
-			return keys[i].bucket < keys[j].bucket
-		}
-		return keys[i].id < keys[j].id
-	})
+	sortKeys(keys)
 	for _, k := range keys {
 		compare(rep, k, looks[k])
 	}
 	return rep, nil
 }
 
-func verifyDisk(ctx context.Context, cat catalogue.Catalogue, d Disk, state map[string]catalogue.BucketState,
+func sortKeys(keys []volKey) {
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].bucket != keys[j].bucket {
+			return keys[i].bucket < keys[j].bucket
+		}
+		return keys[i].id < keys[j].id
+	})
+}
+
+// openDisk lists the disk's root after checking that it is the disk it was
+// given as. A non-empty why means the disk cannot be examined.
+func openDisk(d Disk, cluster [16]byte) (root []string, why string) {
+	id, err := disk.ReadIdentity(d.FS)
+	switch {
+	case err != nil:
+		return nil, fmt.Sprintf("identity file: %v", err)
+	case id.ClusterID != cluster:
+		return nil, "the disk belongs to another cluster"
+	case catalogue.DiskID(id.DiskID) != d.ID:
+		return nil, fmt.Sprintf("the disk's identity says it is disk %x", id.DiskID[:4])
+	}
+	root, err = d.FS.ReadDir(".")
+	if err != nil {
+		return nil, fmt.Sprintf("read disk root: %v", err)
+	}
+	return root, ""
+}
+
+func verifyDisk(ctx context.Context, cat catalogue.Catalogue, d Disk, root []string, state map[string]catalogue.BucketState,
 	rep *Report, looks map[volKey][]*look, cvol map[volKey]catalogue.Volume) error {
 	vols, err := cat.ListDiskVolumes(ctx, d.ID)
 	if err != nil {
@@ -187,18 +223,18 @@ func verifyDisk(ctx context.Context, cat catalogue.Catalogue, d Disk, state map[
 			}
 		}
 	}
-	root, err := d.FS.ReadDir(".")
-	if err != nil {
-		return fmt.Errorf("scan verify: read disk root: %w", err)
-	}
 	seen := map[volKey]bool{}
+	unread := map[string]error{} // bucket directories that cannot be listed
 	for _, b := range root {
 		if names.ValidateBucket(b) != nil || state[b] == catalogue.BucketDeleted {
 			continue
 		}
 		ents, err := d.FS.ReadDir(b)
 		if err != nil {
-			continue // not a directory
+			if st, serr := d.FS.Stat(b); serr != nil || st.IsDir {
+				unread[b] = err
+			}
+			continue // otherwise a file at the root, not a directory
 		}
 		for _, e := range ents {
 			hex, ok := strings.CutSuffix(e, ".vol")
@@ -227,33 +263,47 @@ func verifyDisk(ctx context.Context, cat catalogue.Catalogue, d Disk, state map[
 				add(KindStray, "replica is %s", st)
 				continue
 			}
-			l, err := examine(d, b, id, v, add)
-			if err != nil {
-				return err
-			}
-			if l != nil {
+			if l := examine(d, b, id, v, add); l != nil {
 				looks[k] = append(looks[k], l)
 			}
 		}
 	}
-	for k, r := range replica {
-		if r.State == catalogue.ReplicaOK && !seen[k] {
-			kind := KindMissingFile
-			if cvol[k].State != catalogue.VolumeSealed {
-				kind = KindUnsealedGone
-			}
-			rep.Findings = append(rep.Findings, Finding{kind, d.ID, k.bucket, k.id, "the catalogue lists an ok replica; the file is absent"})
+	keys := make([]volKey, 0, len(replica))
+	for k := range replica {
+		keys = append(keys, k)
+	}
+	sortKeys(keys)
+	reported := map[string]bool{}
+	for _, k := range keys {
+		if replica[k].State != catalogue.ReplicaOK || seen[k] {
+			continue
+		}
+		kind, detail := KindMissingFile, "the catalogue lists an ok replica; the file is absent"
+		if cvol[k].State != catalogue.VolumeSealed {
+			kind = KindUnsealedGone
+		}
+		if err := unread[k.bucket]; err != nil {
+			kind, detail = KindReadError, fmt.Sprintf("bucket directory: %v", err)
+			reported[k.bucket] = true
+		}
+		rep.Findings = append(rep.Findings, Finding{kind, d.ID, k.bucket, k.id, detail})
+	}
+	// An unreadable directory the catalogue lists nothing in is still reported.
+	for _, b := range root {
+		if err := unread[b]; err != nil && !reported[b] {
+			rep.Findings = append(rep.Findings, Finding{Kind: KindReadError, Disk: d.ID, Bucket: b, Detail: fmt.Sprintf("bucket directory: %v", err)})
 		}
 	}
 	return nil
 }
 
 // examine scans one replica file against the catalogue's record of the volume.
-// A returned look is nil if the file could not be read at all.
-func examine(d Disk, bucket string, id uint64, v catalogue.Volume, add func(Kind, string, ...any)) (*look, error) {
+// A returned look is nil if the file could not be read as a volume.
+func examine(d Disk, bucket string, id uint64, v catalogue.Volume, add func(Kind, string, ...any)) *look {
 	f, err := d.FS.OpenFile(volume.Path(bucket, id), 0)
 	if err != nil {
-		return nil, fmt.Errorf("scan verify: open volume: %w", err)
+		add(KindReadError, "open volume: %v", err)
+		return nil
 	}
 	defer f.Close()
 	l := &look{disk: d.ID}
@@ -271,27 +321,28 @@ func examine(d Disk, bucket string, id uint64, v catalogue.Volume, add func(Kind
 	if err != nil {
 		if isFormatErr(err) {
 			add(KindBadHeader, "unreadable volume header: %v", err)
-			return nil, nil
+		} else {
+			add(KindReadError, "%v", err)
 		}
-		return nil, fmt.Errorf("scan verify: %w", err)
+		return nil
 	}
 	l.res = res
 	h := res.Header
 	if h.VolumeID != id || h.Bucket != bucket {
 		add(KindBadHeader, "header names volume %016x in %q", h.VolumeID, h.Bucket)
-		return nil, nil
+		return nil
 	}
 	if int(h.Shard) != v.Shard || int64(h.VolumeNumber) != v.VolumeNumber {
 		add(KindBadHeader, "header says shard %d number %d, the catalogue says shard %d number %d",
 			h.Shard, h.VolumeNumber, v.Shard, v.VolumeNumber)
 	}
 	if !sealed {
-		return l, nil // an open or sealing volume may have a torn tail; recovery owns it
+		return l // an open or sealing volume may have a torn tail; recovery owns it
 	}
 	switch {
 	case !res.Sealed:
 		add(KindNotSealed, "the catalogue says sealed; the valid prefix ends at %d of %d bytes without a seal", res.End, res.Size)
-		return l, nil
+		return l
 	case res.Seal.CommittedLength != uint64(v.CommittedLength) || res.Seal.RecordCount != v.RecordCount:
 		add(KindSealMismatch, "seal says length %d count %d, the catalogue says length %d count %d",
 			res.Seal.CommittedLength, res.Seal.RecordCount, v.CommittedLength, v.RecordCount)
@@ -300,7 +351,7 @@ func examine(d Disk, bucket string, id uint64, v catalogue.Volume, add func(Kind
 		add(KindTail, "%d bytes after the seal", res.Size-res.End)
 	}
 	checkIdx(d, bucket, id, l, add)
-	return l, nil
+	return l
 }
 
 // isFormatErr reports whether err says the bytes are not a valid volume (as

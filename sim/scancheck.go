@@ -79,8 +79,28 @@ func (w *World) checkScan() error {
 	if err != nil {
 		return fmt.Errorf("scan: %w", err)
 	}
-	if d := rep.Damaged(); len(d) > 0 {
-		return fmt.Errorf("scan: %d damaged replica finding(s) after the settle, first: %v", len(d), d[0])
+	// A torn erase on a node that is down reads as not-sealed until the node
+	// returns and finishes it (format-v1 §7: "an unfinished erasure, not
+	// corruption"; the same exemption as checkVolume). checkErasedSettled has
+	// already required that no live node has an erasure pending. Only
+	// not-sealed, only on a replica with an erasure pending (approved
+	// 2026-12-10, racy seed 951).
+	unfinished := func(f scan.Finding) (bool, error) {
+		if f.Kind != scan.KindNotSealed {
+			return false, nil
+		}
+		v, err := w.cat.GetVolume(ctx, catalogue.VolumeID(f.Volume))
+		if err != nil {
+			return false, err
+		}
+		return erasePending(v, f.Disk), nil
+	}
+	for _, f := range rep.Damaged() {
+		if ok, err := unfinished(f); err != nil {
+			return err
+		} else if !ok {
+			return fmt.Errorf("scan: damaged replica after the settle: %v", f)
+		}
 	}
 	dry, err := scan.Rebuild(rep, disks, false)
 	if err != nil {
@@ -105,7 +125,11 @@ func (w *World) checkScan() error {
 		return err
 	}
 	for _, f := range after.Findings {
-		if f.Kind.Repairable() || !f.Kind.Info() {
+		ok, err := unfinished(f)
+		if err != nil {
+			return err
+		}
+		if f.Kind.Repairable() || !f.Kind.Info() && !ok {
 			return fmt.Errorf("scan: after a rebuild: %v", f)
 		}
 	}

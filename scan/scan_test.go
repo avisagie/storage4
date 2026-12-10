@@ -3,6 +3,7 @@ package scan_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"math/rand/v2"
 	"reflect"
 	"strings"
@@ -50,6 +51,7 @@ func newEnv(t *testing.T) *env {
 	for i := byte(1); i <= 3; i++ {
 		must(cat.RegisterDisk(ctx, did(i), node))
 		m := disk.NewMem(disk.MemOptions{})
+		must(disk.WriteIdentity(m, disk.Identity{ClusterID: [16]byte{1}, NodeID: uint16(node), DiskID: did(i)}))
 		e.mems = append(e.mems, m)
 		e.disks = append(e.disks, scan.Disk{ID: did(i), FS: m})
 	}
@@ -290,6 +292,57 @@ func TestReportFile(t *testing.T) {
 		`{"format":"storage4-scan-report","version":1,"findings":[{"disk":"zz"}]}`} {
 		if _, err := scan.DecodeReport(strings.NewReader(bad)); err == nil {
 			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
+
+// A directory that is not the disk it was given as (an empty mount point,
+// another disk, another cluster) is not examined: its files would all read as
+// missing and the planner would replace them.
+func TestWrongDirectoryIsNotExamined(t *testing.T) {
+	for name, ident := range map[string]*disk.Identity{
+		"empty":         nil,
+		"other disk":    {ClusterID: [16]byte{1}, NodeID: 1, DiskID: did(2)},
+		"other cluster": {ClusterID: [16]byte{9}, NodeID: 1, DiskID: did(1)},
+	} {
+		e := newEnv(t)
+		m := disk.NewMem(disk.MemOptions{})
+		if ident != nil {
+			if err := disk.WriteIdentity(m, *ident); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.disks[0].FS = m
+		r := e.verify()
+		if len(r.Findings) != 1 || r.Findings[0].Kind != scan.KindBadDisk || r.Findings[0].Disk != did(1) || r.Volumes != 2 {
+			t.Fatalf("%s: %v", name, r.Findings)
+		}
+	}
+}
+
+// A read error is a finding about that replica; the run goes on.
+func TestReadErrorsAreFindings(t *testing.T) {
+	for name, tc := range map[string]struct {
+		match   func(disk.Op, string) bool
+		want    scan.Kind
+		volumes int
+	}{
+		"open":      {func(op disk.Op, vol string) bool { return op.Kind == disk.OpOpen && op.Path == vol }, scan.KindReadError, 3},
+		"read":      {func(op disk.Op, vol string) bool { return op.Kind == disk.OpRead && op.Path == vol }, scan.KindReadError, 3},
+		"list dir":  {func(op disk.Op, _ string) bool { return op.Kind == disk.OpReadDir && op.Path == "bk" }, scan.KindReadError, 2},
+		"list root": {func(op disk.Op, _ string) bool { return op.Kind == disk.OpReadDir && op.Path == "." }, scan.KindBadDisk, 2},
+	} {
+		e := newEnv(t)
+		vol := e.path("vol")
+		e.disks[0].FS = disk.NewFaulty(e.mems[0], func() {}, func(op disk.Op) disk.Decision {
+			if tc.match(op, vol) {
+				return disk.Decision{Err: errors.New("input/output error")}
+			}
+			return disk.Decision{}
+		})
+		r := e.verify()
+		if len(r.Findings) != 1 || r.Findings[0].Kind != tc.want || r.Findings[0].Disk != did(1) || r.Volumes != tc.volumes {
+			t.Fatalf("%s: %d volumes, %v", name, r.Volumes, r.Findings)
 		}
 	}
 }

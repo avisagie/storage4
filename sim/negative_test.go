@@ -460,3 +460,44 @@ func TestCheckFiresOnMissingReplica(t *testing.T) {
 	}
 	t.Fatal("no healthy sealed volume to damage")
 }
+
+// The final scan accepts not-sealed only where an erasure is pending.
+func TestCheckFiresOnUnsealedReplica(t *testing.T) {
+	w, err := New(Config{Seed: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for range w.cfg.Steps {
+		if err := w.Step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.settleRepair(); err != nil {
+		t.Fatal(err)
+	}
+	vols, err := w.sealedVolumes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range vols {
+		for _, r := range v.Replicas {
+			if r.State != catalogue.ReplicaOK || r.ErasePending || !w.intact(r.Disk, v) {
+				continue
+			}
+			f, err := w.diskMem[r.Disk].OpenFile(volume.Path(v.Bucket, uint64(v.ID)), disk.Write)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if err := f.Truncate(v.CommittedLength); err != nil { // the seal is gone
+				t.Fatal(err)
+			}
+			if err := w.checkScan(); err == nil || !strings.Contains(err.Error(), "not-sealed") {
+				t.Fatalf("the check did not fire: %v", err)
+			}
+			return
+		}
+	}
+	t.Fatal("no healthy sealed replica to damage")
+}

@@ -125,7 +125,7 @@ func (p *planner) readReports() {
 			switch f.Kind {
 			case scan.KindMissingFile:
 				p.gone[k] = true
-			case scan.KindBadHeader, scan.KindNotSealed, scan.KindSealMismatch, scan.KindTail:
+			case scan.KindBadHeader, scan.KindNotSealed, scan.KindSealMismatch, scan.KindTail, scan.KindReadError:
 				p.damaged[k] = true
 			case scan.KindReplicaDiffer:
 				p.differ[k] = true
