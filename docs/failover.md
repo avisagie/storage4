@@ -1,6 +1,6 @@
 # PostgreSQL failover runbook
 
-Status: written 2026-12-10, **awaiting review**. Rehearsed by `TestE2EPostgresFailover` (`make e2e`).
+Status: written 2026-12-10, not reviewed; **parked 2026-12-11**. Rehearsed by `TestE2EPostgresFailover` (`make e2e`).
 
 The rule behind every step: **the catalogue must never go back in time** (design-notes §8). Leases, epochs, volume numbers, volume IDs, bucket state and the erasure list must not be lost. If you cannot meet a step's condition, stop. Writes stay unavailable until it is met; reads continue from the nodes' caches.
 

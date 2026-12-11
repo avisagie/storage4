@@ -110,6 +110,9 @@ Carried forward (open):
 - **Fixed 2026-12-10 (erasure):** an erasure on a damaged or half-erased `failed` replica no longer counts as applied with the payload on disk (`docs/tools.md` §3.1).
 - **Open (erasure), kept for now (decided 2026-12-10):** `lost` replicas get no erasure targets; a `lost` replica whose file still exists keeps erased content (seen in sim seed 43).
 
+- **PostgreSQL failover: parked (2026-12-11, human).** The runbook (`docs/failover.md`) is not reviewed; what 9c committed stays as it is.
+- **Catalogue rebuild from disks: design proposed 2026-12-11** (`docs/rebuild.md`), decisions in its §6; nothing implemented. Until then, do not start nodes on a re-initialised catalogue of an existing cluster: volume numbers would start at 1 again.
+
 Found by the milestone 9c drills (2026-12-10), both to be decided:
 
 - **A node that was away stays avoided for 10 minutes** (`suspectFor`, `node/disks.go`): a peer that failed to reach its disk places no new volume there, also after it is back. With only three other hosts usable, writes that need a new volume answer `503`; in a drill (four nodes, one restarted, then another stopped cleanly) for about 36 s, until the shard moved to a node without that memory. Proposed: use suspect disks when placement would otherwise fail.
